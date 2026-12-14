@@ -5,10 +5,21 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from bae_pilot import response_patterns, style_history
 from bae_pilot.config import Account, ConversationRule
 from bae_pilot.domain import AppError
-from tests.helpers import RecordingProvider, message, running
-from tests.test_writing_style import ask, manual, resume
+from bae_pilot.models.context import context_chars
+from tests.helpers import (
+    RecordingProvider,
+    ask,
+    inputs,
+    manual,
+    message,
+    pack,
+    raw,
+    resume,
+    running,
+)
 
 LIGHT = "我又赖床了哈哈"
 CHOICE = "工资高和离家近，这两个工作怎么选？"
@@ -211,9 +222,6 @@ async def test_wrong_or_invalid_export_is_rejected_privately_and_disabled_skips_
 
 
 def test_pattern_is_optional_filtered_and_charged_to_context_budget():
-    from bae_pilot.models.context import context_chars
-    from tests.test_context import inputs, pack, raw
-
     hint = {"scene": "choice", "moves": ["问清取舍", "权衡利弊"], "sample_size": 50, "text": "机密"}
     ctx = inputs([raw(42, "当下" * 300)], reply_pattern=hint)
     for budget in (1000, 2000):
@@ -230,8 +238,6 @@ def test_pattern_is_optional_filtered_and_charged_to_context_budget():
 
 
 def examples_from(exchanges):
-    from bae_pilot import response_patterns
-
     return response_patterns.exchanges(
         (speaker, text, i)
         for i, (peer, reply) in enumerate(exchanges)
@@ -240,8 +246,6 @@ def examples_from(exchanges):
 
 
 def test_scene_support_is_independent_of_chatter_and_suppresses_bitter_laughs():
-    from bae_pilot import response_patterns
-
     acting = [
         (f"爱卿，今日想吃{dish}", "臣遵旨，御膳房安排一下")
         for dish in ("包子", "饺子", "面条", "馄饨")
@@ -297,8 +301,6 @@ async def test_comfort_conflict_news_and_advice_do_not_share_moves_or_override_r
 
 
 def test_inconsistent_or_rare_sequences_do_not_invent_a_chain():
-    from bae_pilot import response_patterns
-
     advice = [
         (f"{i}怎么办", reply)
         for i, reply in enumerate(
@@ -316,8 +318,6 @@ def test_inconsistent_or_rare_sequences_do_not_invent_a_chain():
 
 
 def test_local_file_keeps_rare_patterns_validates_order_and_blocks_other_speakers(tmp_path):
-    from bae_pilot import response_patterns, style_history
-
     file = tmp_path / "local.json"
     history_file(file, JOKES + [(f"普通话题{i}", "嗯") for i in range(270)])
     history = style_history.read(file)
@@ -352,8 +352,6 @@ def test_local_file_keeps_rare_patterns_validates_order_and_blocks_other_speaker
     ],
 )
 def test_negated_success_and_ambiguous_cues_are_not_used_to_joke_or_celebrate(text):
-    from bae_pilot import response_patterns
-
     overrides = {
         "playful": {"humor": "夸张到荒诞"},
         "banter": {"humor": "顺着设定接梗"},
@@ -369,8 +367,6 @@ def test_negated_success_and_ambiguous_cues_are_not_used_to_joke_or_celebrate(te
 
 
 def test_negative_suggestions_and_own_opinions_never_become_a_sequence_of_questions():
-    from bae_pilot import response_patterns
-
     samples = [(f"这两款{i}怎么选？", "我更喜欢蓝色，不用比较成本，也别试一周了") for i in range(4)]
     result = response_patterns.learn(examples_from(samples))
     assert "moves" not in result["scenes"]["choice"]

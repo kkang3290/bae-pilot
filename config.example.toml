@@ -1,7 +1,10 @@
+# 此模板仅启用 Mock。真实聊天平台配置见 examples/connectors.toml 和 docs/connectors.md。
 # 数据库凭据通过 BAEPILOT_DATABASE_URL 提供，不要把密码写进 TOML。
 # 默认连接 postgresql://localhost:5432/baepilot；仅支持 PostgreSQL。
 database_schema = "baepilot"
 provider = "fake"
+# auto 在 Anthropic 上合并理解与策略。combined 或 separate 可显式指定。
+planning_mode = "auto"
 model = "claude-opus-5-5"
 model_timeout_s = 30
 model_max_tokens = 2000
@@ -12,7 +15,11 @@ debounce_s = 0.5
 max_wait_s = 2.0
 min_send_interval_s = 1.0
 reply_ttl_s = 60
+# 生成、发送、后台记忆各自独立。另保留一条专用写连接。
 max_parallel = 4
+max_parallel_sends = 8
+max_parallel_memory = 2
+db_read_pool_size = 4
 max_pending_jobs = 1000
 max_job_attempts = 3
 max_reply_chars = 1200
@@ -21,6 +28,11 @@ max_context_chars = 32000
 # auto 会在本地模型和 semantic 依赖可用时混合检索。服务启动时不会自动下载。
 semantic_retrieval = "auto"
 semantic_model_dir = ".runtime/bge-small-zh-v1.5"
+
+# 同一平台的所有账号共用限额。外部平台默认值如下，Mock 默认无最小间隔。
+# [channel_limits.telegram]
+# max_parallel = 4
+# min_interval_s = 0.1
 
 [[accounts]]
 channel = "mock"

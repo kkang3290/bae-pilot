@@ -10,15 +10,9 @@ from pydantic import ValidationError
 from bae_pilot.agents.schemas import RelationshipChange
 from bae_pilot.config import Settings
 from bae_pilot.domain import AppError
+from bae_pilot.models.context import add_relationship_memories, context_chars
 from bae_pilot.storage.repositories import Store
-from tests.helpers import RecordingProvider, message, running
-from tests.test_relationship_memory import change
-
-
-async def say(runtime, n, text, **kw):
-    accepted = await runtime.ingest(message(text, event_id=f"timeline-{n}", **kw))
-    await runtime.drain()
-    return accepted.record_id
+from tests.helpers import RecordingProvider, change, message, running, say
 
 
 async def test_older_explicit_dates_survive_restart_and_unknown_dates_remain_unknown(db_config):
@@ -238,8 +232,6 @@ async def test_old_quote_can_select_its_new_topic_outside_recent_fallback(db_con
 
 
 def test_history_budget_never_separates_old_quotes_from_their_latest_statement():
-    from bae_pilot.models.context import add_relationship_memories, context_chars
-
     step = {
         "status": "active",
         "reported_by": "peer",

@@ -13,16 +13,18 @@ uv run --locked --extra semantic baepilot --config config.example.toml serve
 
 启用混合检索前先[安装本地模型](relationship-memory.md#本地语义检索)。默认 `auto` 缺少模型时仍可启动。通过 `GET /api/v1/status` 的 `data.memory_retrieval` 确认启动模式为 `hybrid` 或 `lexical`。若推理失败或超时，默认只对当次请求回退到关键词检索，日志记录 `semantic_fallback`。
 
-**只允许一个实例和一个 Uvicorn worker。** 同 database/schema 第二实例会报 `database_in_use`，CLI `status` 也需要获得独占实例锁。服务运行时用 HTTP `/api/v1/status`，不要同时开 CLI 仓储。锁由 PostgreSQL session advisory lock 实现，连接关闭自动释放，不存在本地锁文件；不要手动解锁仍在运行的实例。必须使用数据库直连或保持会话的连接方式，不支持 PgBouncer transaction pooling。断开连接后不自动重连继续发送，需排障重启并按 unknown 核对遗留发送。
+**只允许一个实例和一个 Uvicorn worker。** 同 database/schema 第二实例会报 `database_in_use`，CLI `status` 也需要获得独占实例锁。服务运行时用 HTTP `/api/v1/status`，不要同时开 CLI 仓储。锁由 PostgreSQL session advisory lock 实现，连接关闭自动释放，不存在本地锁文件；不要手动解锁仍在运行的实例。必须使用数据库直连或保持会话的连接方式，不支持 PgBouncer transaction pooling。专用写连接断开后不自动重连继续发送，需排障重启并按 unknown 核对遗留发送。
 
-v1、v2 旧库需先停服、备份，再显式执行 `init-db`。详见[长期关系记忆的升级步骤](relationship-memory.md#初始化和升级)。
+连接预算为每个实例 1 条专用写连接加至多 `db_read_pool_size` 条只读连接，默认合计最多 5 条。另给备份和运维留出余量。
+
+v1 至 v4 旧库需先停服、备份，再显式执行 `init-db`。详见[长期关系记忆的升级步骤](relationship-memory.md#初始化和升级)。
 
 ## 停止开关与人工接管
 
 - 停止全部自动回复：使用全局 runtime-controls 设 stopped。
 - 只暂停某账号：提供 channel、account_id 的账号级控制。
 - 单会话临时暂停/本人接管：修改会话 mode=paused/handoff。
-- 识别到本人手动发言自动进入 handoff；不支持的群聊/非文本事件也转交本人。
+- Mock 可以模拟本人发言触发接管。外部渠道忽略群聊和已识别的机器人回声，不能可靠感知本人在平台的手动操作，介入前请显式切换为 handoff。
 
 所有修改都带最新 expected_revision；409 时重新读取状态再决定，不循环强行覆盖。控制生效后不再认领新的发送，pending 草稿被取消；已经进入外部网络的调用无法保证撤回，响应的 in_flight 用于提示。在途结果仍必须被记录。
 
@@ -30,13 +32,13 @@ v1、v2 旧库需先停服、备份，再显式执行 `init-db`。详见[长期�
 
 ## 看哪里判断成功
 
-1. `POST /mock/events` 返回 202：只是持久化接收。
+1. `POST /api/v1/mock/events` 返回 202：只是持久化接收。
 2. 事件 status=handled：生成阶段处理完，不是发送回执。
 3. `C/runs`：查看最新运行的状态和错误代码。生成完成后可看角色 trace 和调用次数。被打断的旧轮可显示为 `superseded` 且 `result` 为空。
 4. `C/outbox`：查看 pending/sending/sent/failed/unknown 等状态。
 5. Mock 下 sent 来自独立模拟收件回执，不是模型自己声称成功。
 
-`GET /healthz` 只说明应用进程可响应。微信 Connector 的 available=false 是正常未实现状态，不是已在后台尝试接入。
+`GET /healthz` 只说明应用进程可响应。`GET /api/v1/connectors` 显示本地配置。外部账号请按[接入指南](connectors.md)逐个核对订阅、连接、消息和平台回执。
 
 ## unknown 的处理
 
@@ -86,11 +88,15 @@ v1、v2 旧库需先停服、备份，再显式执行 `init-db`。详见[长期�
 | 没有自动回复 | 精确白名单、所有 mode、unknown、静默窗口、未来发送间隔 |
 | pending 长时间不发 | 是否到 not_before、是否已过 TTL、Worker 是否运行 |
 | context_too_large | 必要输入超出字符硬限；该任务不重试。看 runs/会话模式，前台接管后核对配置和记忆体积，不能通过重放旧 event_id 补发 |
-| model_budget_exhausted | 剩余调用次数不足以完成本轮。核对 model_max_calls，完整深路径通常需 4 次，有升级和改写时最多需 7 次。不会发送未审核的深路径草稿 |
+| model_budget_exhausted | 剩余调用次数不足以完成本轮。核对 model_max_calls，合并规划的完整深路径用 3 次，含升级和改写最多 6 次。分开规划分别用 4 次和 7 次。不会发送未审核的深路径草稿 |
 | incomplete_snapshot | 内部快照不完整，不能确认消息或创建待发送回复；保留运行记录定位，不手工推进 last_processed |
 | model_* / invalid_model_output | 看运行错误代码；不能用 Fake 成功掩盖真实服务失败 |
-| connector_not_implemented | 微信边界未实现；本次不实践接入 |
-| database_upgrade_required | 停服并备份，确认库名和 schema 后运行 init-db 升到 v3 |
+| connector_credentials_missing / invalid_connector_credentials | 按渠道检查 env_prefix 和对应环境变量后重启 |
+| duplicate_telegram_secret / duplicate_qq_secret / duplicate_connector_identity | 每个机器人使用独立身份和回调密钥 |
+| connector_identity_changed | 旧账号名绑定了其他身份，核对 self_id、工作区或应用 ID，换机器人使用新 account_id |
+| invalid_webhook_signature / stale_webhook | 核对平台验签配置、代理转发的原文与请求头、服务器时间 |
+| connector_disconnected | 检查出站 HTTPS 或 WebSocket 连通性和平台授权，监听任务会退避重连 |
+| database_upgrade_required | 停服并备份，确认库名和 schema 后运行 init-db 升到 v5 |
 | relationship_revision_conflict | 重新读取当前记忆及其来源，检查 expected_memory_id 和来源先后顺序 |
 | temporary_profile_preference | 该原话包含临时限定。请选用能独立支持长期沟通习惯的明确原话 |
 | database_in_use | 使用已运行实例的 API 或先正常停止原实例 |

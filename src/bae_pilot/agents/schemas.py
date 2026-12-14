@@ -28,6 +28,17 @@ class StrategyResult(Contract):
     avoid: list[str] = Field(default_factory=list, max_length=10)
 
 
+class PlanningResult(Contract):
+    understanding: UnderstandingResult
+    strategy: StrategyResult | None = None
+
+    @model_validator(mode="after")
+    def require_strategy(self):
+        if not self.understanding.needs_handoff and self.strategy is None:
+            raise ValueError("a plan must include a strategy unless handing off")
+        return self
+
+
 class TalkResult(Contract):
     action: Literal["reply", "no_reply", "handoff"] = "reply"
     reply: str = Field(default="", max_length=1200)

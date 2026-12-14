@@ -37,11 +37,17 @@ phrasing 是本人在类似场景常用的短语。只在意思一致时参考�
 优先满足当前明确诉求、边界和配置的 style。安慰或争执时不要套用玩笑、笑声和夸张标点。不照抄历史消息，不仿造经历、态度或承诺。样本不足或语境不合时用自然表达，不谈学习过程。
 """
 
+UNDERSTANDING = "提取有原始消息 record_id 依据的事实（陈述需明确归属）、可能解释和未知项。facts 的 source_event_ids 只能引用本次 messages 中实际展示的 record_id。记忆是带类别与归属的背景；未展示原文的记忆来源 ID 不能作为本次新事实的证据。重大不确定或需要本人决定时可建议接管。"
+STRATEGY = "结合原文与理解结果选一个最重要的沟通目标、语气和应避免的做法。区分平时安慰 comfort 和双方有分歧 conflict 的具体场景。仅采用符合当前语境的偏好，把边界写入 avoid。具体问题有依据就直接回答，不要把每轮都变成追问。"
+
 PROMPTS = {
-    "understanding": TURN
-    + "提取有原始消息 record_id 依据的事实（陈述需明确归属）、可能解释和未知项。facts 的 source_event_ids 只能引用本次 messages 中实际展示的 record_id。记忆是带类别与归属的背景；未展示原文的记忆来源 ID 不能作为本次新事实的证据。重大不确定或需要本人决定时可建议接管。",
-    "strategy": TURN
-    + "结合原文与理解结果选一个最重要的沟通目标、语气和应避免的做法。区分平时安慰 comfort 和双方有分歧 conflict 的具体场景。仅采用符合当前语境的偏好，把边界写入 avoid。具体问题有依据就直接回答，不要把每轮都变成追问。",
+    "understanding": TURN + UNDERSTANDING,
+    "strategy": TURN + STRATEGY,
+    "plan": TURN
+    + "先填写 understanding。"
+    + UNDERSTANDING
+    + "若 needs_handoff 为真，strategy 可留空。否则根据上述理解填写 strategy。"
+    + STRATEGY,
     "talk": TURN
     + VOICE
     + "依据原始消息、策略和配置的表达风格写一条自然简洁的回复。回应对方具体在意的事，不照搬上一条我方发言，不套用固定安慰话术。只在确有必要时问一个具体问题。收到 review 时按反馈重新写。对方明确要求不回复或无需接话时返回 no_reply。短路径信息不足时设置 requires_deep=true，旧草稿不会发送。必须本人决定时返回 handoff。不要自己决定新的关系承诺。",
@@ -65,6 +71,6 @@ relationship_memories 仅用于对照已有主题，不是新证据。同一件�
 
 
 def system_prompt(role, context):
-    if role in ("strategy", "talk", "review") and context.get("reply_pattern"):
+    if role in ("plan", "strategy", "talk", "review") and context.get("reply_pattern"):
         return PROMPTS[role] + "\n" + PATTERN
     return PROMPTS[role]

@@ -53,8 +53,10 @@ _REQUEST = re.compile(
 
 
 def requested_support(text):
-    matches = list(_REQUEST.finditer(text))
-    return matches[-1].lastgroup if matches else None
+    latest = None
+    for match in _REQUEST.finditer(text):
+        latest = match.lastgroup
+    return latest
 
 
 def _mentions(row, blocked):

@@ -8,6 +8,7 @@ from langsmith import tracing_context
 
 from bae_pilot.agents.schemas import (
     GraphResult,
+    PlanningResult,
     ReviewResult,
     StrategyResult,
     TalkResult,
@@ -53,18 +54,29 @@ class ConversationGraph:
         self.provider = provider
         self.settings = settings
         graph = StateGraph(TurnState)
-        graph.add_node("understanding", self._understanding)
-        graph.add_node("strategy", self._strategy)
+        combined = settings.planning_mode == "combined" or (
+            settings.planning_mode == "auto" and settings.provider == "anthropic"
+        )
+        self.first_step = "plan" if combined else "understanding"
+        if combined:
+            graph.add_node("plan", self._plan)
+        else:
+            graph.add_node("understanding", self._understanding)
+            graph.add_node("strategy", self._strategy)
+            graph.add_edge("strategy", "talk")
+        graph.add_conditional_edges(START, lambda s: self.first_step if s["deep"] else "talk")
+        graph.add_conditional_edges(
+            self.first_step,
+            lambda s: (
+                "validate"
+                if s["understanding"]["needs_handoff"]
+                else ("talk" if combined else "strategy")
+            ),
+        )
         graph.add_node("talk", self._talk)
         graph.add_node("review", self._review)
         graph.add_node("rewrite", self._rewrite)
         graph.add_node("validate", self._validate)
-        graph.add_conditional_edges(START, lambda s: "understanding" if s["deep"] else "talk")
-        graph.add_conditional_edges(
-            "understanding",
-            lambda s: "validate" if s["understanding"]["needs_handoff"] else "strategy",
-        )
-        graph.add_edge("strategy", "talk")
         graph.add_conditional_edges("talk", self._after_talk)
         graph.add_conditional_edges(
             "review",
@@ -91,15 +103,18 @@ class ConversationGraph:
         validated = await complete_role(
             self.provider, self.settings, role, prepared.payload, schema
         )
-        if role == "understanding" and any(
-            not set(item.source_event_ids) <= prepared.visible_source_ids
-            for item in validated.facts
+        output = validated.model_dump()
+        updates = output if role == "plan" else {role: output}
+        understanding = updates.get("understanding")
+        if understanding and any(
+            not set(item["source_event_ids"]) <= prepared.visible_source_ids
+            for item in understanding["facts"]
         ):
             raise AppError("invalid_fact_evidence", 502)
-        return {
-            role: validated.model_dump(),
-            "trace": [*state["trace"], role],
-        }
+        return {**updates, "trace": [*state["trace"], role]}
+
+    async def _plan(self, state):
+        return {**await self._call("plan", state, PlanningResult), "deep": True}
 
     async def _understanding(self, state):
         return {**await self._call("understanding", state, UnderstandingResult), "deep": True}
@@ -121,8 +136,13 @@ class ConversationGraph:
         if talk["action"] != "reply":
             return "validate"
         if talk["requires_deep"]:
-            return "validate" if state["deep"] else "understanding"
+            return "validate" if state["deep"] else self.first_step
+        if not self._valid_length(talk["reply"]):
+            return "validate"
         return "review" if state["deep"] else "validate"
+
+    def _valid_length(self, reply):
+        return 0 < len(reply.strip()) <= self.settings.max_reply_chars
 
     async def _validate(self, state):
         talk = state.get("talk", {})
@@ -130,13 +150,13 @@ class ConversationGraph:
         reason = ""
         if state.get("understanding", {}).get("needs_handoff") or talk.get("requires_deep"):
             status, reason = "handoff", "needs_human_context"
+        reply = talk.get("reply", "").strip()
+        if status == "reply" and not self._valid_length(reply):
+            status, reason = "handoff", "invalid_reply_length"
         # A revise verdict applies to the previous draft. A rewrite can choose
         # silence, but any deep-path reply still needs its own passing review.
         if status == "reply" and state["deep"] and state.get("review", {}).get("verdict") != "pass":
             status, reason = "handoff", "review_not_passed"
-        reply = talk.get("reply", "").strip()
-        if status == "reply" and (not reply or len(reply) > self.settings.max_reply_chars):
-            status, reason = "handoff", "invalid_reply_length"
         result = GraphResult(
             status=status,
             reply=reply if status == "reply" else "",

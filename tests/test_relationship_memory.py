@@ -6,15 +6,16 @@ import psycopg
 import pytest
 from psycopg import sql
 
+from bae_pilot.agents.graph import ConversationGraph
+from bae_pilot.agents.schemas import MemoryItem, RelationshipChange
+from bae_pilot.cli import database_command
 from bae_pilot.config import Settings
 from bae_pilot.domain import AppError
 from bae_pilot.storage.repositories import Store
-from tests.helpers import RecordingProvider, message, running
+from tests.helpers import RecordingProvider, change, inputs, message, raw, running
 
 
 async def test_upgrade_v1_is_explicit_atomic_and_preserves_snapshot(db_config):
-    from bae_pilot.cli import database_command
-
     settings = Settings(**db_config)
     with psycopg.connect(db_config["database_url"]) as db:
         db.execute(
@@ -44,11 +45,10 @@ async def test_upgrade_v1_is_explicit_atomic_and_preserves_snapshot(db_config):
     await database_command(settings, "init-db")
     store = await Store.open(settings)
     try:
-        assert await store._one("SELECT version FROM schema_version") == {"version": 3}
+        assert await store._one("SELECT version FROM schema_version") == {"version": 5}
         assert (await store.memories(message().key))[0]["content"] == "旧快照"
         assert await store.relationship_memories(message().key) == []
         assert (await store.memory_batch(message().key, 2, 40))[2] == []
-        from bae_pilot.agents.schemas import RelationshipChange
 
         item = RelationshipChange(**change(1, "我喜欢喝热茶"))
         await store.edit_relationship_memory(message().key, item, None, 1000)
@@ -57,30 +57,7 @@ async def test_upgrade_v1_is_explicit_atomic_and_preserves_snapshot(db_config):
         await store.close()
 
 
-def change(
-    source,
-    quote,
-    *,
-    topic="饮品",
-    category="preference",
-    subject="peer",
-    action="remember",
-    content=None,
-):
-    return {
-        "category": category,
-        "subject": subject,
-        "topic": topic,
-        "action": action,
-        "content": content or quote,
-        "source_event_id": source,
-        "quote": quote,
-    }
-
-
 async def test_relationship_changes_are_versioned_and_isolated(runtime):
-    from bae_pilot.agents.schemas import RelationshipChange
-
     key = message().key
     first = await runtime.ingest(message("我爱喝热茶"))
     second = await runtime.ingest(message("现在只喝白水", event_id="second"))
@@ -103,8 +80,6 @@ async def test_relationship_changes_are_versioned_and_isolated(runtime):
     "damage", ["foreign", "unquoted", "bot", "old", "wrong_subject", "duplicate"]
 )
 async def test_invalid_evidence_rolls_back_both_memories(runtime, damage):
-    from bae_pilot.agents.schemas import MemoryItem, RelationshipChange
-
     key = message().key
     foreign = await runtime.ingest(message("我爱喝茶", conversation_id="other"))
     old = await runtime.ingest(message("我爱喝茶"))
@@ -138,8 +113,6 @@ async def test_invalid_evidence_rolls_back_both_memories(runtime, damage):
 
 
 async def test_agreement_status_and_old_relevant_experience_survive_newer_noise(runtime):
-    from bae_pilot.agents.schemas import RelationshipChange
-
     key = message().key
 
     async def write(n, text, topic, category, action="remember"):
@@ -236,9 +209,6 @@ async def test_no_reply_can_record_a_preference_without_creating_a_send(db_confi
 
 
 async def test_recall_never_crowds_out_required_context_or_proves_a_new_fact():
-    from bae_pilot.agents.graph import ConversationGraph
-    from tests.test_context import inputs, raw
-
     recalled = dict(change(1, "喝茶"), status="active", reported_by="peer", source_time=1000)
     context = inputs([raw(2, "当前" * 260)], relationship_memories=[recalled], queued_event_ids=[2])
     provider = RecordingProvider(understanding=[{"needs_handoff": True}])
@@ -342,8 +312,6 @@ async def test_oversized_backlog_splits_whole_messages_and_checkpoints_each_batc
 
 
 async def test_quote_correction_with_unchanged_summary_is_persisted(runtime):
-    from bae_pilot.agents.schemas import RelationshipChange
-
     key = message().key
     first = await runtime.ingest(message("我喜欢喝拿铁，不加糖"))
     initial = RelationshipChange(

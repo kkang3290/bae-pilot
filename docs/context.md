@@ -45,13 +45,13 @@
 
 | 调用 | 携带的已生成结果 |
 |---|---|
-| Understanding | 无旧 Talk 或旧 Review |
+| Plan 或单独的 Understanding | 无旧 Talk 或旧 Review |
 | Strategy | Understanding |
 | 首次 Talk（包括升级后的首次深路径 Talk） | Understanding、Strategy，若已生成 |
 | 重写 Talk | Understanding、Strategy、上版 Talk、Review 反馈 |
 | Review | Understanding、Strategy、最新 Talk；不带自己的上次 Review |
 
-完整图状态仍保留用于路由与最终校验。短路径升级的旧草稿不会发出，也不会污染 Understanding、Strategy 或新草稿生成。重写仍最多一次；调用预算、trace、GraphResult 与管理 API 合同不变。
+完整图状态仍保留用于路由与最终校验。短路径升级的旧草稿不会发出，也不会污染 Understanding、Strategy 或新草稿生成。重写仍最多一次；合并模式在 trace 中记录一次 `plan`，后续角色仍收到独立的 understanding 与 strategy 字段。
 
 ## 字符预算与折叠
 
@@ -98,7 +98,7 @@ len(json.dumps(context, ensure_ascii=False))
 - min/max 是折叠 ID 的包络，不表示该连续区间内每条消息都被省略；事实保护可能让区间内某些原文仍被保留。
 - 标记不是事实、不是新摘要，也不是可调用的原文读取工具。
 
-Understanding 的 facts.source_event_ids 必须属于**该次实际输入 messages** 的 record_id，不是裁剪前的候选集合。记忆所携带但本次没展示原文的 ID 不能绕过此校验。已接受事实的原文在后续 Strategy、Talk、Review 请求中持续保护，独立审核不能只得到摘要却被要求对照不存在的原文。
+单独或合并规划时，Understanding 的 facts.source_event_ids 必须属于**该次实际输入 messages** 的 record_id，不是裁剪前的候选集合。记忆所携带但本次没展示原文的 ID 不能绕过此校验。已接受事实的原文在后续 Strategy、Talk、Review 请求中持续保护，独立审核不能只得到摘要却被要求对照不存在的原文。
 
 原始事件始终留在 PostgreSQL，应用/管理者可按完整会话身份和来源 ID 找回；模型本轮没有取回工具。**原文可找回不等于模型视图无损。** 窗口之外或被折叠、又没有提炼进记忆的信息仍可能遗漏，包括未被保存的历史约束；提示词要求对关键依据缺失先澄清或接管，不把“未展示”当作“不存在”。
 

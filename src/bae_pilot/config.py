@@ -15,6 +15,7 @@ class Account(Contract):
     channel: Identifier = "mock"
     account_id: Identifier = "demo-account"
     self_id: Identifier = "self"
+    env_prefix: str | None = Field(default=None, pattern=r"^[A-Z][A-Z0-9_]{0,63}$")
 
 
 class ConversationRule(ConversationKey):
@@ -28,12 +29,22 @@ class ConversationRule(ConversationKey):
     style_history_file: Path | None = None
 
 
+class ChannelLimit(Contract):
+    max_parallel: int = Field(default=4, ge=1, le=64)
+    min_interval_s: float = Field(default=0.1, ge=0, le=3600)
+
+
+DEFAULT_CHANNEL_LIMIT = ChannelLimit()
+MOCK_CHANNEL_LIMIT = ChannelLimit(min_interval_s=0)
+
+
 class Settings(Contract):
     database_url: SecretStr = Field(
         default=SecretStr("postgresql://localhost:5432/baepilot"), repr=False
     )
     database_schema: str = Field(default="baepilot", pattern=r"^[a-z_][a-z0-9_]{0,62}$")
     provider: Literal["fake", "anthropic"] = "fake"
+    planning_mode: Literal["auto", "combined", "separate"] = "auto"
     model: str = "claude-opus-5-5"
     model_timeout_s: float = Field(default=30, gt=0, le=300)
     model_max_tokens: int = Field(default=2000, ge=256, le=16000)
@@ -45,6 +56,10 @@ class Settings(Contract):
     min_send_interval_s: float = Field(default=1, ge=0, le=3600)
     reply_ttl_s: float = Field(default=60, gt=0, le=3600)
     max_parallel: int = Field(default=4, ge=1, le=32)
+    max_parallel_sends: int = Field(default=8, ge=1, le=64)
+    max_parallel_memory: int = Field(default=2, ge=1, le=16)
+    db_read_pool_size: int = Field(default=4, ge=1, le=32)
+    channel_limits: dict[Identifier, ChannelLimit] = Field(default_factory=dict)
     max_pending_jobs: int = Field(default=1000, ge=1, le=10000)
     max_job_attempts: int = Field(default=3, ge=1, le=5)
     max_reply_chars: int = Field(default=1200, ge=1, le=1200)
@@ -77,25 +92,35 @@ class Settings(Contract):
         accounts = {(a.channel, a.account_id) for a in self.accounts}
         if len(accounts) != len(self.accounts):
             raise ValueError("duplicate account")
-        keys = [r.scope for r in self.conversations]
-        if len(set(keys)) != len(keys):
+        for account in self.accounts:
+            if account.channel != "mock" and (
+                not account.env_prefix or not {"account_id", "self_id"} <= account.model_fields_set
+            ):
+                raise ValueError("external accounts require account_id, self_id and env_prefix")
+            if account.account_id in (".", "..") or account.self_id in (".", ".."):
+                raise ValueError("invalid account identifier")
+        if any(rule.conversation_id in (".", "..") for rule in self.conversations):
+            raise ValueError("invalid conversation identifier")
+        prefixes = [a.env_prefix for a in self.accounts if a.env_prefix]
+        if len(prefixes) != len(set(prefixes)):
+            raise ValueError("duplicate connector credential prefix")
+        if len({r.identity for r in self.conversations}) != len(self.conversations):
             raise ValueError("duplicate conversation rule")
         if any((r.channel, r.account_id) not in accounts for r in self.conversations):
             raise ValueError("conversation refers to unregistered account")
         return self
 
+    def channel_limit(self, channel: str) -> ChannelLimit:
+        default = MOCK_CHANNEL_LIMIT if channel == "mock" else DEFAULT_CHANNEL_LIMIT
+        return self.channel_limits.get(channel, default)
+
     def rule_for(self, key: ConversationKey) -> ConversationRule | None:
-        return next((r for r in self.conversations if r.scope == key.scope), None)
+        identity = key.identity
+        return next((r for r in self.conversations if r.identity == identity), None)
 
     def account_for(self, key: ConversationKey) -> Account | None:
-        return next(
-            (
-                a
-                for a in self.accounts
-                if (a.channel, a.account_id) == (key.channel, key.account_id)
-            ),
-            None,
-        )
+        account = (key.channel, key.account_id)
+        return next((a for a in self.accounts if (a.channel, a.account_id) == account), None)
 
 
 def load_settings(path: str | Path | None = None) -> Settings:

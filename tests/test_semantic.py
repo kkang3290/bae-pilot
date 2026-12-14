@@ -319,3 +319,52 @@ async def test_timeout_uses_keyword_results_while_local_encoder_is_still_busy(db
             assert [row["memory_id"] for row in rows] == [mid]
         finally:
             release.set()
+
+
+async def test_parallel_queries_batch_misses_and_keep_scope_specific_cache():
+    import asyncio
+
+    from bae_pilot.services.retrieval import SemanticSearch
+
+    class Vector:
+        def __init__(self, text):
+            self.text = text
+
+        def __matmul__(self, other):
+            return float(self.text == other.text)
+
+    class Encoder:
+        def __init__(self):
+            self.calls = []
+
+        def encode(self, texts):
+            self.calls.append(list(texts))
+            return [Vector(t) for t in texts]
+
+    class Store:
+        async def semantic_page(self, key, before, limit):
+            return [
+                {
+                    "memory_id": 7,
+                    "topic": key.conversation_id,
+                    "content": "detail",
+                    "quote": "detail",
+                }
+            ]
+
+    encoder = Encoder()
+    search = SemanticSearch(encoder, required=True)
+
+    async def lookup(scope):
+        return await search.scores(Store(), message(conversation_id=scope).key, "apple")
+
+    assert await asyncio.gather(lookup("apple"), lookup("apple"), lookup("pear")) == [
+        {7: 0.65},
+        {7: 0.65},
+        {},
+    ]
+    assert len(encoder.calls) == 1
+    assert await lookup("apple") == {7: 0.65}
+    assert await lookup("pear") == {}
+    assert len(encoder.calls) == 1
+    await search.close()

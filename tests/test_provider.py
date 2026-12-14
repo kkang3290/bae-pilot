@@ -186,3 +186,17 @@ async def test_response_pattern_instructions_only_accompany_selected_patterns():
         assert body["untrusted_conversation_data"]["reply_pattern"] == hint
     finally:
         await provider.close()
+
+
+async def test_official_sdk_supports_combined_plan_schema():
+    from bae_pilot.agents.schemas import PlanningResult
+
+    provider, requests = await build_provider('{"understanding":{},"strategy":{"goal":"listen"}}')
+    try:
+        plan = await provider.complete("plan", {"messages": []}, PlanningResult)
+        assert plan.strategy.goal == "listen"
+        assert len(requests) == 1
+        schema = json.loads(requests[0].content)["output_config"]["format"]["schema"]
+        assert set(schema["properties"]) == {"understanding", "strategy"}
+    finally:
+        await provider.close()

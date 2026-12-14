@@ -9,37 +9,8 @@ from bae_pilot.agents.graph import ConversationGraph
 from bae_pilot.agents.schemas import ReviewResult, TalkResult, UnderstandingResult
 from bae_pilot.config import Settings
 from bae_pilot.domain import AppError
-from tests.helpers import RecordingProvider
-
-
-def raw(record_id, text, *, direction="inbound"):
-    return {
-        "record_id": record_id,
-        "direction": direction,
-        "origin": "peer" if direction == "inbound" else "bot",
-        "message_type": "text",
-        "text": text,
-    }
-
-
-def inputs(messages, **extra):
-    return {
-        "messages": messages,
-        "memories": [],
-        "style": "自然",
-        "history_window": 40,
-        "memory_version": 0,
-        **extra,
-    }
-
-
-def pack(context, *, required_ids, max_chars=1600, role="talk", state=None):
-    # Import inside the test call so a missing feature is a test failure, not collection failure.
-    from bae_pilot.models.context import prepare_context
-
-    return prepare_context(
-        context, role=role, state=state or {}, required_ids=required_ids, max_chars=max_chars
-    )
+from bae_pilot.models.context import messages_lower_bound
+from tests.helpers import RecordingProvider, inputs, pack, raw
 
 
 def test_small_input_keeps_verbatim_messages_and_projects_private_fields():
@@ -135,8 +106,6 @@ def test_hard_budget_includes_coverage_metadata_and_accepts_exact_boundary():
 @pytest.mark.parametrize("text", ["中", "😀", '"\\\n\t\b', "é", " "])
 @pytest.mark.parametrize("count", [0, 1, 201])
 def test_preflight_lower_bound_never_exceeds_actual_message_array(text, count):
-    from bae_pilot.models.context import messages_lower_bound
-
     messages = [raw(10**18 + i, text) for i in range(count)]
     actual_chars = len(json.dumps(messages, ensure_ascii=False))
     assert messages_lower_bound(count, count * len(text)) <= actual_chars
@@ -294,3 +263,83 @@ async def test_oversized_required_input_never_reaches_provider():
     with pytest.raises(AppError, match="context_too_large"):
         await graph.run(inputs([raw(1, "当前" * 1000)], queued_event_ids=[1]))
     assert provider.calls == []
+
+
+@pytest.mark.parametrize(
+    ("provider_name", "mode", "start"),
+    [
+        ("anthropic", "auto", ["plan"]),
+        ("anthropic", "separate", ["understanding", "strategy"]),
+        ("fake", "combined", ["plan"]),
+    ],
+)
+async def test_planning_modes_keep_independent_review(provider_name, mode, start):
+    provider = RecordingProvider()
+    settings = Settings(provider=provider_name, planning_mode=mode)
+    result = await ConversationGraph(provider, settings).run(inputs([raw(1, "我有些失望")]))
+    assert result.status == "reply"
+    assert result.trace == [*start, "talk", "review", "validate"]
+    assert result.model_calls == len(start) + 2 == len(provider.calls)
+    assert provider.calls[-1][1]["understanding"]["facts"][0]["source_event_ids"] == [1]
+    assert provider.calls[-1][1]["strategy"]["goal"]
+
+
+async def test_combined_rewrite_and_escalation_keep_private_draft_out_of_planning():
+    provider = RecordingProvider(
+        talk=[TalkResult(reply="private-draft", requires_deep=True)],
+        review=[ReviewResult(verdict="revise")],
+    )
+    result = await ConversationGraph(provider, Settings(planning_mode="combined")).run(
+        inputs([raw(1, "你好")])
+    )
+    assert result.trace == ["talk", "plan", "talk", "review", "talk", "review", "validate"]
+    assert "private-draft" not in str(provider.calls[1:])
+    assert result.status == "reply"
+
+
+async def test_combined_plan_rejects_unknown_evidence_and_missing_strategy():
+    for plan, code in [
+        (
+            {
+                "understanding": {"facts": [{"statement": "无依据", "source_event_ids": [9]}]},
+                "strategy": {"goal": "倾听"},
+            },
+            "invalid_fact_evidence",
+        ),
+        ({"understanding": {}}, "invalid_model_output"),
+    ]:
+        provider = RecordingProvider(plan=[plan])
+        with pytest.raises(AppError, match=code):
+            await ConversationGraph(provider, Settings(planning_mode="combined")).run(
+                inputs([raw(1, "我有些失望")])
+            )
+        assert [r for r, _ in provider.calls] == ["plan"]
+
+
+async def test_combined_handoff_and_oversized_drafts_stop_before_review():
+    settings = Settings(planning_mode="combined", max_reply_chars=2)
+    for provider, reason, calls in [
+        (
+            RecordingProvider(plan=[{"understanding": {"needs_handoff": True}}]),
+            "needs_human_context",
+            1,
+        ),
+        (RecordingProvider(talk=[TalkResult(reply="超长了")]), "invalid_reply_length", 2),
+    ]:
+        result = await ConversationGraph(provider, settings).run(inputs([raw(1, "我有些失望")]))
+        assert (result.status, result.reply, result.reason, result.model_calls) == (
+            "handoff",
+            "",
+            reason,
+            calls,
+        )
+        assert "review" not in result.trace
+
+
+async def test_combined_path_never_sends_without_review_when_budget_runs_out():
+    provider = RecordingProvider()
+    with pytest.raises(AppError, match="model_budget_exhausted"):
+        await ConversationGraph(
+            provider, Settings(planning_mode="combined", model_max_calls=2)
+        ).run(inputs([raw(1, "我有些失望")]))
+    assert [r for r, _ in provider.calls] == ["plan", "talk"]

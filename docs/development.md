@@ -80,12 +80,12 @@ src/bae_pilot/
   domain.py                  # 不含框架副作用的统一契约
   agents/                    # 角色提示词、结构化输出、实际 StateGraph
   models/                    # Fake/官方 SDK、共享字符测量与前台上下文打包
-  connectors/                # 渠道协议、Mock、未实现微信
+  connectors/                # 按账号注册的外部渠道、Mock 与统一投递协议
   services/                  # 入站、调度、唯一发送服务、异步记忆
   storage/                   # SQL schema、短事务仓储
 ```
 
-PostgreSQL schema_version=3。schema.sql 保留 v1 基线，空库在同一事务中依次执行基线、002_relationship_memory.sql 和 003_relationship_timeline.sql。已有 v1、v2 库需显式 init-db，未知版本或无版本信息的非空 schema 拒绝打开。新增迁移时测试旧数据保留、失败回滚、重复运行及 wheel 内 SQL 文件。
+PostgreSQL 当前使用 `schema_version=5`。[迁移执行器](../src/bae_pilot/storage/migrations.py)按 `MIGRATIONS` 的顺序在同一事务中运行缺失的 SQL 文件。每执行一个脚本都核对版本号，未推进到指定版本就回滚整次升级。新增迁移请将 SQL 文件放在 `src/bae_pilot/storage/` 并追加到清单末尾。已有 v1 至 v4 库需显式 init-db，未知版本或无版本信息的非空 schema 拒绝打开。新增迁移时测试旧数据保留、失败回滚、重复运行及 wheel 内 SQL 文件。
 
 ## 测试层次
 
@@ -102,7 +102,7 @@ PostgreSQL schema_version=3。schema.sql 保留 v1 基线，空库在同一事�
 - Provider：使用**官方 SDK** 和 HTTP mock transport 返回完整合成 SSE；验证实际请求参数、拒绝、截断与解析，不调用真实模型。
 - CLI：演示不继承真实 Provider 环境；临时 schema 所有权校验与清理、数据库初始化、启动边界和配置错误不回显 token/连接密码。
 
-测试时只在平台或模型外部边界替换依赖；数据库始终为真实 PostgreSQL，不做 SQL mock、不使用替代存储。数据库测试显式要求 BAEPILOT_TEST_DATABASE_URL；未设置时明确失败，纯领域/Provider 测试不需要连接。每个数据库测试创建独立 baepilot_test_<uuid> schema，结束时核对标记并只清理自身 schema；测试 URL 必须指向可创建 schema 的专用合成开发/测试库。合成事件工厂和普通 Runtime 生命周期放在 `tests/helpers.py` 复用，重启/崩溃和受控并发测试保留自己的清理顺序。使用可控时钟及 asyncio.Event 构造竞态，不靠长时间 sleep。`Runtime.drain()` 只排空**当前到期**任务；未来到期任务需推进测试时钟，不是自动等待所有延迟任务。
+测试使用合成消息、受控平台传输和模型响应。并发测试在读取边界加入同步点，验证跨会话并行、同会话有序、平台限额和修订一致性。数据库集成测试始终使用真实 PostgreSQL，不做 SQL mock、不使用替代存储。数据库测试显式要求 BAEPILOT_TEST_DATABASE_URL；未设置时明确失败，纯领域/Provider 测试不需要连接。每个数据库测试创建独立 baepilot_test_<uuid> schema，结束时核对标记并只清理自身 schema；测试 URL 必须指向可创建 schema 的专用合成开发/测试库。合成事件工厂和普通 Runtime 生命周期放在 `tests/helpers.py` 复用，重启/崩溃和受控并发测试保留自己的清理顺序。使用可控时钟及 asyncio.Event 构造竞态，不靠长时间 sleep。`Runtime.drain()` 只排空**当前到期**任务；未来到期任务需推进测试时钟，不是自动等待所有延迟任务。
 
 上下文策略详见 [上下文管理](context.md)。新增回归必须覆盖超过窗口仍完整确认 queued、201 条可容纳短消息、巨大积压预检不解码正文、outbound 晚于 queued 上界落库、来源只能引用实际可见消息，以及前台超限只失败一次/旧 revision 不接管/后台超限保留旧快照。涉及仓储的测试仍使用真实 PostgreSQL；预检测试只观察真实行解码，不替换 SQL 结果。字符缩减的合成测量注明是否包含覆盖元数据和角色结果，不宣称等价于 token、费用或情感质量改善。
 
@@ -112,4 +112,4 @@ PostgreSQL schema_version=3。schema.sql 保留 v1 基线，空库在同一事�
 
 目前 Fake 只用于流程示例。换成真实模型之前，另做匿名合成对话质量评估，测事实归属、承诺、表达、接管和成本，不把单元测试数当作情感质量指标。
 
-新增渠道见 [Connector 文档](connectors.md)，微信实机实践留待后续。调试数据必须使用合成内容，不能为了测试方便导入私人聊天。
+新增渠道时在 `connectors/registry.py` 注册适配器，并更新[配置模板](../examples/connectors.toml)与 [Connector 文档](connectors.md)。在 `tests/test_platforms.py` 覆盖平台认证、账号与会话隔离、回放和收发。调试数据必须使用合成内容，不能为了测试方便导入私人聊天。

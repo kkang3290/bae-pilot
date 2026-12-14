@@ -4,7 +4,7 @@
 
 ## 认证与响应
 
-除 `GET /healthz` 外，数据和控制接口需要：
+`GET /healthz` 可在本机直接访问。外部平台的 `/webhooks/v1/{channel}/{account_id}` 使用[独立的回调认证](connectors.md#需要-https-回调的渠道)。所有 `/api/v1` 数据和控制接口都需要以下请求头。
 
 ```text
 Authorization: Bearer <BAEPILOT_API_TOKEN>
@@ -27,7 +27,7 @@ Authorization: Bearer <BAEPILOT_API_TOKEN>
 | 409 | 同事件 ID 不同内容、控制 revision 冲突、数据库被其他实例占用 |
 | 413 / 422 | 请求过大 / 输入契约不合法、Mock 冒充其他渠道 |
 | 429 | 本机 API 简易限流 |
-| 501 | 微信未实现，或渠道不支持投递查询 |
+| 501 | 渠道不支持投递查询 |
 | 503 | 持久任务队列已满等暂时不可用情况 |
 
 OpenAPI：`GET /api/v1/openapi.json`，同样需要 token。没有公开 Swagger UI。
@@ -43,7 +43,9 @@ OpenAPI：`GET /api/v1/openapi.json`，同样需要 token。没有公开 Swagger
 | 方法 | 路径 | 返回/用途 |
 |---|---|---|
 | GET | `/healthz` | 进程健康与 Provider 名称；不表示渠道实机连通 |
-| GET | `/api/v1/connectors` | 能力与 available/reason |
+| GET | `/api/v1/connectors` | Mock 与各渠道能力，已配置的外部账号包含 account_id 和 transport，未配置的渠道返回 not_configured |
+| POST | `/webhooks/v1/{channel}/{account_id}` | 平台原生回调和验证请求，按渠道验签并返回相应格式 |
+| GET | `/webhooks/v1/{channel}/{account_id}` | 仅企业微信和 Meta 的回调地址验证 |
 | GET | `/api/v1/status` | 会话、控制、任务与投递状态计数，以及启动时的 `data.memory_retrieval`（`hybrid` 或 `lexical`） |
 | POST | `/api/v1/mock/events` | 提交 Mock 绑定事件 |
 | GET | `/api/v1/events/{record_id}` | 已入库事件及其处理状态 |

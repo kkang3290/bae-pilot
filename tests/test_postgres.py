@@ -1,14 +1,16 @@
 import asyncio
+from contextlib import asynccontextmanager, contextmanager
 
 import psycopg
 import pytest
 from psycopg import sql
 
-from bae_pilot.config import Settings
+from bae_pilot.agents.schemas import GraphResult, MemoryItem
+from bae_pilot.config import Account, ConversationRule, Settings
 from bae_pilot.domain import AppError
 from bae_pilot.services.runtime import Runtime
 from bae_pilot.storage.repositories import Store
-from tests.helpers import message
+from tests.helpers import RecordingProvider, message, running
 
 
 async def test_postgres_persists_native_json_evidence_and_timestamps(runtime, db_config):
@@ -76,9 +78,23 @@ async def test_session_lock_rejects_second_instance_and_is_released_on_close(db_
 
 async def test_job_claim_is_atomic_and_outbox_cursor_is_stable(runtime):
     await runtime.ingest(message())
-    job = (await runtime.store.due_jobs(runtime.clock()))[0]
-    claims = await asyncio.gather(*(runtime.store.claim_job(job["job_id"]) for _ in range(5)))
-    assert claims.count(True) == 1
+    claims = await asyncio.gather(
+        *(
+            runtime.store.poll(
+                runtime.clock(),
+                generation_slots=1,
+                busy=(),
+                memory_slots=1,
+                memory_busy=(),
+                send_slots=0,
+                channel_slots={},
+            )
+            for _ in range(5)
+        )
+    )
+    assert [job["scope"] for batch in claims for job in batch["jobs"] or []] == [
+        message().key.scope
+    ]
     await runtime.store.recover(runtime.clock())
     for index in range(3):
         if index:
@@ -141,9 +157,6 @@ async def test_lost_database_session_cannot_accept_or_send_new_work(runtime, db_
 
 @pytest.mark.parametrize("account_only", [False, True])
 async def test_control_change_cancels_all_selected_conversations_only(db_config, account_only):
-    from bae_pilot.config import Account, ConversationRule
-    from tests.helpers import running
-
     async with running(
         db_config,
         accounts=[Account(), Account(account_id="other-account")],
@@ -182,14 +195,11 @@ async def test_control_change_cancels_all_selected_conversations_only(db_config,
         )
         assert (await runtime.store.event(accepted[1].record_id))["status"] == "ignored_control"
         assert (await runtime.store.event(accepted[0].record_id))["status"] == "handled"
-        assert [job["scope"] for job in await runtime.store.due_jobs(runtime.clock())] == (
-            [events[2].key.scope] if account_only else []
-        )
+        pending = await runtime.store._all("SELECT scope FROM jobs WHERE status='pending'")
+        assert pending == ([{"scope": events[2].key.scope}] if account_only else [])
 
 
 async def test_memory_snapshot_saves_all_items_and_can_be_cleared(runtime):
-    from bae_pilot.agents.schemas import MemoryItem
-
     first = await runtime.ingest(message())
     items = [
         MemoryItem(kind="summary", content=f"memory-{index}", source_event_ids=[first.record_id])
@@ -215,8 +225,6 @@ async def test_memory_snapshot_saves_all_items_and_can_be_cleared(runtime):
 
 @pytest.mark.parametrize("source_id", [-1, 2**80])
 async def test_memory_rejects_invalid_id_ranges_without_database_cast_errors(runtime, source_id):
-    from bae_pilot.agents.schemas import MemoryItem
-
     accepted = await runtime.ingest(message())
     with pytest.raises(AppError, match="invalid_memory_evidence") as error:
         await runtime.store.save_memories(
@@ -230,8 +238,6 @@ async def test_memory_rejects_invalid_id_ranges_without_database_cast_errors(run
 
 
 async def test_snapshot_includes_every_queued_message_beyond_recent_window(db_config):
-    from tests.helpers import RecordingProvider, running
-
     provider = RecordingProvider()
     async with running(db_config, provider=provider) as runtime:
         accepted = [await runtime.ingest(message(event_id=f"queued-{i}")) for i in range(201)]
@@ -248,11 +254,10 @@ async def test_snapshot_includes_every_queued_message_beyond_recent_window(db_co
         ) == [{"count": 201}]
 
 
-@pytest.mark.parametrize("max_chars", [1000, 32000])
-async def test_snapshot_decodes_queued_payloads_once_or_not_at_all_on_overflow(runtime, max_chars):
-    first = await runtime.ingest(message("旧" * 4000))
-    second = await runtime.ingest(message("新" * 4000, event_id="second"))
-    original_factory = runtime.store.db.row_factory
+@contextmanager
+def decoded_events(store):
+    """Observe JSONB decoded by the real connection, without replacing query results."""
+    original_factory = store.db.row_factory
     decoded_messages = []
 
     def observe_rows(cursor):
@@ -261,26 +266,51 @@ async def test_snapshot_decodes_queued_payloads_once_or_not_at_all_on_overflow(r
         def observe(values):
             row = build(values)
             if isinstance(row.get("payload"), dict):
-                decoded_messages.append(row)
+                decoded_messages.append(row["record_id"])
             return row
 
         return observe
 
-    runtime.store.db.row_factory = observe_rows
+    store.db.row_factory = observe_rows
     try:
-        snapshot = await runtime.store.snapshot(message().key, runtime.clock(), 40, max_chars)
+        yield decoded_messages
     finally:
-        runtime.store.db.row_factory = original_factory
+        store.db.row_factory = original_factory
+
+
+async def test_memory_batch_decodes_each_source_once_and_skips_lookahead(runtime, monkeypatch):
+    accepted = [await runtime.ingest(message(event_id=f"source-{i}")) for i in range(41)]
+    read = runtime.store.read
+    decoded = []
+
+    @asynccontextmanager
+    async def observed_read():
+        async with read() as reader:
+            with decoded_events(reader) as rows:
+                yield reader
+                decoded.extend(rows)
+
+    monkeypatch.setattr(runtime.store, "read", observed_read)
+    end, rows, fresh = await runtime.store.memory_batch(message().key, accepted[-1].record_id, 10)
+    expected = [event.record_id for event in accepted[:40]]
+    assert end == expected[-1]
+    assert fresh == [row["record_id"] for row in rows] == expected
+    assert sorted(decoded) == expected
+
+
+@pytest.mark.parametrize("max_chars", [1000, 32000])
+async def test_snapshot_decodes_queued_payloads_once_or_not_at_all_on_overflow(runtime, max_chars):
+    first = await runtime.ingest(message("旧" * 4000))
+    second = await runtime.ingest(message("新" * 4000, event_id="second"))
+    with decoded_events(runtime.store) as decoded_messages:
+        snapshot = await runtime.store.snapshot(message().key, runtime.clock(), 40, max_chars)
     assert snapshot["queued_count"] == 2
     if max_chars == 1000:
         assert snapshot["context_overflow"] is True
         assert "messages" not in snapshot and "queued_event_ids" not in snapshot
         assert decoded_messages == []
     else:
-        assert [row["record_id"] for row in decoded_messages] == [
-            first.record_id,
-            second.record_id,
-        ]
+        assert decoded_messages == [first.record_id, second.record_id]
         assert snapshot["queued_event_ids"] == [first.record_id, second.record_id]
         assert [row["record_id"] for row in snapshot["messages"]] == [
             first.record_id,
@@ -292,8 +322,6 @@ async def test_snapshot_decodes_queued_payloads_once_or_not_at_all_on_overflow(r
 
 @pytest.mark.parametrize("damage", ["missing", "undercounted", "duplicate", "foreign", "overflow"])
 async def test_incomplete_snapshot_cannot_confirm_messages_or_create_outbox(runtime, damage):
-    from bae_pilot.agents.schemas import GraphResult
-
     foreign = await runtime.ingest(message(conversation_id="not-authorized"))
     first = await runtime.ingest(message())
     second = await runtime.ingest(message(event_id="second"))

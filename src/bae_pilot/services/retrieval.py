@@ -3,8 +3,8 @@
 import asyncio
 import logging
 import re
-import threading
-from collections import OrderedDict
+from collections import OrderedDict, deque
+from hashlib import sha256
 from heapq import nlargest
 
 from bae_pilot.domain import AppError
@@ -25,45 +25,84 @@ class SemanticSearch:
         self.required = required
         self.timeout = timeout
         self._cache = OrderedDict()
-        self._lock = threading.Lock()
+        self._pending = deque()
+        self._worker = None
 
-    def _score_page(self, scope, text, query, rows):
-        # This lock lives in the worker thread so cancelling an async caller
-        # cannot race with a still-running inference on the same cache.
-        with self._lock:
-            pending = [] if query is not None else [text]
-            missing = []
-            for row in rows:
-                key = (scope, row["memory_id"])
-                if key not in self._cache:
-                    missing.append(key)
-                    detail = row["content"]
-                    if row["quote"] not in detail:
-                        detail += " " + row["quote"]
-                    pending.extend((row["topic"], row["topic"] + " " + detail))
-                else:
-                    self._cache.move_to_end(key)
-            if pending:
-                encoded = iter(self.encoder.encode(pending))
-                if query is None:
-                    query = next(encoded)
-                for key in missing:
-                    self._cache[key] = next(encoded), next(encoded)
-                while len(self._cache) > 4096:
+    async def close(self):
+        if self._worker:
+            await self._worker
+        self._cache.clear()
+
+    async def _flush(self):
+        # Only one inference runs at a time. Waiting for the same encoder
+        # consumes no executor threads. A caller timeout only cancels its page.
+        while self._pending:
+            # Coalesce results arriving on separate pool connections.
+            await asyncio.sleep(0.001)
+            batch = []
+            missing = {}
+            for _ in range(min(4, len(self._pending))):
+                future, texts = self._pending.popleft()
+                if future.cancelled():
+                    continue
+                batch.append((future, texts))
+                missing.update((k, v) for k, v in texts.items() if k not in self._cache)
+            try:
+                if missing:
+                    vectors = await asyncio.to_thread(self.encoder.encode, list(missing.values()))
+                    self._cache.update(zip(missing, vectors, strict=True))
+                for future, texts in batch:
+                    if future.cancelled():
+                        continue
+                    future.set_result([self._cache[key] for key in texts])
+            except Exception:
+                for future, _ in batch:
+                    if not future.done():
+                        future.set_exception(AppError("semantic_inference_failed", 503))
+            finally:
+                while len(self._cache) > 8192:
                     self._cache.popitem(last=False)
-            scores = {}
-            for row in rows:
-                memory_id = row["memory_id"]
-                topic, detail = self._cache[scope, memory_id]
-                content_score = float(query @ detail)
-                # A concise topic can be closer to a paraphrase than a long quote.
-                score = max(content_score, 0.65 * float(query @ topic) + 0.35 * content_score)
-                if score >= 0.56:
-                    scores[memory_id] = score
-            return query, scores
+
+    async def _vectors(self, scope, texts):
+        # The cache holds only opaque per-conversation keys and local vectors.
+        keys = [(scope, sha256(text.encode()).digest()) for text in texts]
+        vectors = {}
+        missing = {}
+        for key, text in zip(keys, texts, strict=True):
+            if key in self._cache:
+                self._cache.move_to_end(key)
+                vectors[key] = self._cache[key]
+            else:
+                missing[key] = text
+        if missing:
+            if len(self._pending) >= 64:
+                raise AppError("semantic_queue_full", 503)
+            future = asyncio.get_running_loop().create_future()
+            self._pending.append((future, missing))
+            if self._worker is None or self._worker.done():
+                self._worker = asyncio.create_task(self._flush(), name="baepilot-semantic")
+            vectors.update(zip(missing, await future, strict=True))
+        return [vectors[key] for key in keys]
+
+    async def _score_page(self, scope, text, rows):
+        texts = [text]
+        for row in rows:
+            detail = row["content"]
+            if row["quote"] not in detail:
+                detail += " " + row["quote"]
+            texts.extend((row["topic"], row["topic"] + " " + detail))
+        encoded = iter(await self._vectors(scope, texts))
+        query = next(encoded)
+        scores = {}
+        for row in rows:
+            topic, detail = next(encoded), next(encoded)
+            content_score = float(query @ detail)
+            score = max(content_score, 0.65 * float(query @ topic) + 0.35 * content_score)
+            if score >= 0.56:
+                scores[row["memory_id"]] = score
+        return scores
 
     async def scores(self, store, key, text):
-        query = None
         before = None
         top = {}
         text = _query(text)
@@ -75,11 +114,8 @@ class SemanticSearch:
             if not rows:
                 break
             try:
-                # Never time out the shared Postgres connection mid-statement.
                 async with asyncio.timeout_at(deadline):
-                    query, batch = await asyncio.to_thread(
-                        self._score_page, key.scope, text, query, rows
-                    )
+                    batch = await self._score_page(key.scope, text, rows)
             except Exception:
                 if self.required:
                     raise AppError("semantic_inference_failed", 503) from None

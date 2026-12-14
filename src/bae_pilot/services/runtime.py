@@ -1,4 +1,4 @@
-"""Single-process durable scheduler with per-conversation serialization."""
+"""Application lifecycle, turn preparation and durable job execution."""
 
 import asyncio
 import logging
@@ -8,7 +8,7 @@ from bae_pilot import response_patterns, writing_style
 from bae_pilot.agents.graph import ConversationGraph
 from bae_pilot.connectors.base import Connector
 from bae_pilot.connectors.mock import MockConnector
-from bae_pilot.connectors.wechat import WeChatConnector
+from bae_pilot.connectors.registry import Platforms
 from bae_pilot.domain import AppError, ConversationKey
 from bae_pilot.models.context import asks_for_recap
 from bae_pilot.models.fake import FakeProvider
@@ -18,25 +18,24 @@ from bae_pilot.services.dispatch import DispatchService
 from bae_pilot.services.ingestion import IngestionService
 from bae_pilot.services.memory import MemoryService
 from bae_pilot.services.retrieval import SemanticSearch
+from bae_pilot.services.scheduler import Scheduler
 from bae_pilot.storage.repositories import Store
 
 logger = logging.getLogger(__name__)
 
 
 class Runtime:
-    def __init__(self, settings, *, provider=None, clock=time.time):
+    def __init__(self, settings, *, provider=None, clock=time.time, connector_transport=None):
         self.settings = settings
         self.provider = provider
         self.clock = clock
         self.store = None
         self.connectors: dict[str, Connector] = {}
+        self.platforms = Platforms(self, connector_transport)
         self.control_gate = asyncio.Lock()
-        self._tick_gate = asyncio.Lock()
         self.wake = asyncio.Event()
-        self._active = {}
+        self.scheduler = Scheduler(self)
         self._generations: dict[str, asyncio.Task] = {}
-        self._worker = None
-        self._closing = False
         self.ingestion = IngestionService(self)
         self.dispatch = DispatchService(self)
         self.memory = MemoryService(self)
@@ -47,12 +46,14 @@ class Runtime:
             raise AppError("runtime_already_started")
         self.store = await Store.open(self.settings)
         try:
-            await self.store.load_style_history(self.settings)
+            self.platforms.configure()
+            await self.store.load_style_history()
             mode = self.settings.semantic_retrieval
             encoder = await asyncio.to_thread(load_encoder, self.settings.semantic_model_dir, mode)
             self.semantic = (
                 SemanticSearch(encoder, required=mode == "required") if encoder else None
             )
+            await self.platforms.bind()
             await self.store.recover(self.clock())
             if self.provider is None:
                 if self.settings.provider == "fake":
@@ -62,38 +63,36 @@ class Runtime:
 
                     self.provider = AnthropicProvider(self.settings)
             self.graph = ConversationGraph(self.provider, self.settings)
-            self.connectors.update(
-                mock=MockConnector(self.store, self.clock), wechat=WeChatConnector()
-            )
-            self._closing = False
+            self.connectors["mock"] = MockConnector(self.store, self.clock)
             if worker:
-                self._worker = asyncio.create_task(self._loop(), name="baepilot-worker")
+                self.platforms.start()
+                self.scheduler.start()
         except BaseException:
+            await self.platforms.close()
             await self.store.close()
             self.store = None
             raise
 
     async def close(self):
-        self._closing = True
-        self.wake.set()
-        if self._worker:
-            self._worker.cancel()
-            await asyncio.gather(self._worker, return_exceptions=True)
-            self._worker = None
-        tasks = list(self._active.values())
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        self._active.clear()
-        self.semantic = None
+        await self.platforms.stop()
+        await self.scheduler.close()
+        await self.platforms.close()
+        if self.semantic:
+            await self.semantic.close()
+            self.semantic = None
         if self.provider is not None:
             await self.provider.close()
         if self.store:
             await self.store.close()
             self.store = None
 
-    async def ingest(self, event, *, bound_channel=None):
-        accepted = await self.ingestion.accept(event, bound_channel)
+    def connector_for(self, key):
+        if key.channel == "mock":
+            return self.connectors.get("mock")
+        return self.platforms.accounts.get((key.channel, key.account_id))
+
+    async def ingest(self, event, *, bound_channel=None, reply_context=None):
+        accepted = await self.ingestion.accept(event, bound_channel, reply_context)
         if not accepted.duplicate and accepted.status != "echo":
             self._cancel_generation(event.key.scope)
         return accepted
@@ -145,21 +144,37 @@ class Runtime:
             raise AppError("conversation_not_authorized", 403)
         return await self.store.writing_style(key)
 
+    async def _context_inputs(self, key, query):
+        # Parallel readers have individual MVCC snapshots. A correction or
+        # background commit during retrieval invalidates the combined view.
+        for _ in range(3):
+            generation = self.store.relationship_generation(key.scope)
+            try:
+                async with asyncio.TaskGroup() as group:
+                    recent = group.create_task(self.store.recent_memory(key))
+                    recall = group.create_task(self.recall(key, query))
+                    profile = group.create_task(self.store.relationship_profile(key))
+                    style = group.create_task(self.store.writing_style(key))
+            except ExceptionGroup as errors:
+                # Keep the underlying AppError for retry and budget handling.
+                raise errors.exceptions[0] from None
+            if generation == self.store.relationship_generation(key.scope):
+                return profile.result(), style.result(), recent.result(), recall.result()
+        raise AppError("context_changed", 503)
+
     async def _run_turn(self, key, context):
         if not context.get("context_overflow"):
             queued = set(context["queued_event_ids"])
             messages = [m["text"] for m in context["messages"] if m["record_id"] in queued]
-            if "relationship_memories" not in context:
-                context["relationship_memories"] = await self.recall(
-                    key, "\n".join(reversed(messages))
-                )
-            profile = await self.store.relationship_profile(key)
-            learned = await self.store.writing_style(key)
+            profile, learned, recent, memories = await self._context_inputs(
+                key, "\n".join(reversed(messages))
+            )
+            context.update(recent)
             context["writing_style"] = writing_style.for_reply(
                 learned, messages, profile, context["style"]
             )
             context["relationship_profile"], context["relationship_memories"] = for_turn(
-                profile, messages, context["relationship_memories"]
+                profile, messages, memories
             )
             context["reply_pattern"] = response_patterns.for_reply(
                 learned, messages, context["relationship_profile"], context["style"]
@@ -197,11 +212,11 @@ class Runtime:
                     self.clock(),
                     self.settings.context_message_limit,
                     self.settings.max_context_chars,
-                    defer_recall=self.semantic is not None,
+                    defer_memories=True,
                 )
                 if snapshot:
                     result = await self._generate(key, {**snapshot, "style": rule.style})
-                    send_id = await self.store.finish_run(
+                    await self.store.finish_run(
                         key,
                         snapshot,
                         result,
@@ -210,14 +225,12 @@ class Runtime:
                         self.settings.min_send_interval_s,
                         self.settings.max_pending_jobs,
                     )
-                    if send_id:
-                        await self.dispatch.send(send_id)
             await self.store.finish_job(job["job_id"])
         except Exception as exc:
             code = exc.code if isinstance(exc, AppError) else type(exc).__name__
             if snapshot:
                 await self.store.fail_run(snapshot["run_id"], code)
-            attempts = job["attempts"] + 1
+            attempts = job["attempts"]
             budget_exhausted = isinstance(exc, AppError) and exc.code in {
                 "context_too_large",
                 "model_budget_exhausted",
@@ -237,65 +250,8 @@ class Runtime:
                         )
             logger.warning("job_failed", extra={"job_id": job["job_id"], "error_code": code})
 
-    async def _send_pending(self, send_id):
-        try:
-            await self.dispatch.send(send_id)
-        except Exception as exc:
-            logger.warning("dispatch_failed", extra={"error_code": type(exc).__name__})
-
-    def _reap(self):
-        for scope, task in list(self._active.items()):
-            if task.done():
-                del self._active[scope]
-                task.result()
-
     async def tick(self):
-        async with self._tick_gate:
-            return await self._tick()
+        return await self.scheduler.tick()
 
-    def _foreground_count(self):
-        return sum(kind != "memory" for kind, _ in self._active)
-
-    async def _tick(self):
-        self._reap()
-        started = 0
-        for job in await self.store.due_jobs(self.clock()):
-            identity = (job["kind"], job["scope"])
-            if identity in self._active:
-                continue
-            if job["kind"] == "memory":
-                if any(kind == "memory" for kind, _ in self._active):
-                    continue
-            elif self._foreground_count() >= self.settings.max_parallel:
-                continue
-            if await self.store.claim_job(job["job_id"]):
-                self._active[identity] = asyncio.create_task(self._run_job(job))
-                started += 1
-        for row in await self.store.pending_deliveries(self.clock()):
-            identity = ("process", row["scope"])
-            if (
-                identity not in self._active
-                and self._foreground_count() < self.settings.max_parallel
-            ):
-                self._active[identity] = asyncio.create_task(self._send_pending(row["send_id"]))
-                started += 1
-        return started
-
-    async def drain(self, max_rounds=200):
-        """Process currently due work only; tests advance a clock for future work."""
-        for _ in range(max_rounds):
-            started = await self.tick()
-            if self._active:
-                await asyncio.gather(*list(self._active.values()))
-            elif not started:
-                return
-        raise AppError("drain_budget_exhausted", 503)
-
-    async def _loop(self):
-        while not self._closing:
-            self.wake.clear()
-            await self.tick()
-            try:
-                await asyncio.wait_for(self.wake.wait(), timeout=0.05)
-            except TimeoutError:
-                pass
+    async def drain(self, max_rounds=10000):
+        return await self.scheduler.drain(max_rounds)

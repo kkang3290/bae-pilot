@@ -1,52 +1,37 @@
 """Short PostgreSQL transactions; never await a model or channel in a transaction."""
 
 import asyncio
-import json
 import logging
 import uuid
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from datetime import UTC, datetime
-from pathlib import Path
 
 import psycopg
-from psycopg import sql
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from bae_pilot import response_patterns, style_history, writing_style
 from bae_pilot.domain import Acceptance, AppError, ConversationKey, IncomingEvent
 from bae_pilot.models.context import messages_lower_bound
-from bae_pilot.storage import relationships
+from bae_pilot.storage import migrations, relationships
+from bae_pilot.storage.connections import Queries, configure_session, read_pool
+from bae_pilot.storage.scheduling import POLL
 
 logger = logging.getLogger(__name__)
 
-MIGRATIONS = ("schema.sql", "002_relationship_memory.sql", "003_relationship_timeline.sql")
-
-
-def encode(value):
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-
-
-def account_scope(key):
-    return encode([key.channel, key.account_id])
+MEMORY_BATCH_SIZE = 40
 
 
 def timestamp(value):
     return datetime.fromtimestamp(value, UTC)
 
 
-def record(row):
-    """Keep the existing epoch-seconds application/API contract, with native SQL timestamps."""
-    return {
-        key: value.timestamp() if isinstance(value, datetime) else value
-        for key, value in row.items()
-    }
-
-
-class Store:
+class Store(Queries):
     def __init__(self, connection, settings):
-        self.db = connection
+        super().__init__(connection)
+        self._readers = read_pool(settings)
+        self._settings = settings
         self._gate = asyncio.Lock()
         self._style_sources = {
             rule.scope: (settings.account_for(rule).self_id, rule.style_learning_after)
@@ -54,11 +39,13 @@ class Store:
             if rule.style_learning
         }
         self._writing_styles = {}
+        self._style_generation = dict.fromkeys(self._style_sources, 0)
+        self._relationship_generation = {}
         self._style_history = {}
 
-    async def load_style_history(self, settings):
+    async def load_style_history(self):
         # Startup only, before the first request. Database maintenance skips exports.
-        self._style_history = await asyncio.to_thread(style_history.load, settings)
+        self._style_history = await asyncio.to_thread(style_history.load, self._settings)
 
     @classmethod
     async def open(cls, settings, *, migrate=False):
@@ -73,45 +60,17 @@ class Store:
             )
             store = cls(connection, settings)
             # A dedicated connection owns this lock for the Store's entire lifetime.
-            # No pooling/reconnect: a lost lock session must not silently resume sending.
+            # The pool has no write path and never replaces this session.
             locked = await store._one(
                 "SELECT pg_try_advisory_lock(hashtextextended(current_database() || ':' || %s, 0)) AS locked",
                 (settings.database_schema,),
             )
             if not locked["locked"]:
                 raise AppError("database_in_use", 409)
-            await store._execute("SET statement_timeout = '10s'")
-            await store._execute("SET lock_timeout = '5s'")
-            await store._execute("SET idle_in_transaction_session_timeout = '15s'")
+            await configure_session(connection, settings.database_schema)
             async with store.transaction():
-                await store._execute(
-                    sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(
-                        sql.Identifier(settings.database_schema)
-                    )
-                )
-                await store._execute(
-                    sql.SQL("SET search_path TO {}, pg_catalog").format(
-                        sql.Identifier(settings.database_schema)
-                    )
-                )
-                tables = await store._all(
-                    "SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname=%s",
-                    (settings.database_schema,),
-                )
-                version = 0
-                if tables:
-                    if not any(table["tablename"] == "schema_version" for table in tables):
-                        raise AppError("unsupported_database_version", 503)
-                    versions = await store._all("SELECT version FROM schema_version")
-                    if len(versions) != 1 or versions[0]["version"] not in range(
-                        1, len(MIGRATIONS) + 1
-                    ):
-                        raise AppError("unsupported_database_version", 503)
-                    version = versions[0]["version"]
-                    if version < len(MIGRATIONS) and not migrate:
-                        raise AppError("database_upgrade_required", 503)
-                for script in MIGRATIONS[version:]:
-                    await store._run_sql_file(script)
+                await migrations.initialize(store, settings.database_schema, migrate=migrate)
+            await store._readers.open()
             return store
         except BaseException as exc:
             if connection is not None:
@@ -121,35 +80,39 @@ class Store:
             raise
 
     async def close(self):
-        await self.db.close()
-
-    async def _run_sql_file(self, name):
-        script = await asyncio.to_thread(Path(__file__).with_name(name).read_text)
-        await self._execute(script)
+        try:
+            await self._readers.close()
+        finally:
+            await self.db.close()
 
     @asynccontextmanager
-    async def transaction(self):
+    async def read(self):
+        if self.db.closed:
+            raise AppError("database_error", 503)
+        try:
+            async with self._readers.connection() as connection, connection.transaction():
+                yield Queries(connection)
+        except psycopg.Error:
+            raise AppError("database_error", 503) from None
+
+    def relationship_generation(self, scope):
+        return self._relationship_generation.get(scope, 0)
+
+    def _relationships_changed(self, scope):
+        self._relationship_generation[scope] = self.relationship_generation(scope) + 1
+
+    @asynccontextmanager
+    async def _writer(self):
         async with self._gate:
             try:
-                async with self.db.transaction():
-                    yield
+                yield
             except psycopg.Error:
                 raise AppError("database_error", 503) from None
 
-    async def _execute(self, query, args=None):
-        async with self.db.cursor() as cursor:
-            await cursor.execute(query, args)
-
-    async def _one(self, query, args=None):
-        async with self.db.cursor() as cursor:
-            await cursor.execute(query, args)
-            row = await cursor.fetchone()
-            return record(row) if row is not None else None
-
-    async def _all(self, query, args=None):
-        async with self.db.cursor() as cursor:
-            await cursor.execute(query, args)
-            return [record(row) for row in await cursor.fetchall()]
+    @asynccontextmanager
+    async def transaction(self):
+        async with self._writer(), self.db.transaction():
+            yield
 
     async def _audit(self, scope, action, now, **details):
         await self._execute(
@@ -157,18 +120,18 @@ class Store:
             (scope, action, Jsonb(details), timestamp(now)),
         )
 
-    async def _open(self, key):
-        controls = await self._all(
-            "SELECT mode FROM controls WHERE scope IN (%s,%s)", ("*", account_scope(key))
-        )
-        return all(item["mode"] == "auto" for item in controls)
-
-    async def _unknown(self, scope):
-        return (
-            await self._one(
-                "SELECT send_id FROM outbox WHERE scope=%s AND status='unknown' LIMIT 1", (scope,)
-            )
-            is not None
+    async def _routing_state(self, key):
+        """Read fresh controls and delivery blockers at each decision, within its transaction."""
+        return await self._one(
+            """SELECT revision,last_processed,
+                      mode='auto' AND NOT EXISTS (
+                          SELECT FROM controls WHERE scope IN ('*',%s) AND mode<>'auto'
+                      ) AS enabled,
+                      EXISTS (
+                          SELECT FROM outbox WHERE scope=c.scope AND status='unknown'
+                      ) AS unknown_deliveries
+               FROM conversations c WHERE scope=%s""",
+            (key.account_scope, key.scope),
         )
 
     async def _cancel(self, scopes, status="cancelled"):
@@ -187,18 +150,21 @@ class Store:
             )
 
     async def _enqueue(self, kind, scope, now, payload=None, debounce=0, max_wait=0, capacity=1000):
+        payload = payload or {}
         current = await self._one(
-            "SELECT * FROM jobs WHERE kind=%s AND scope=%s AND status='pending'", (kind, scope)
+            "SELECT job_id,first_at,payload FROM jobs WHERE kind=%s AND scope=%s AND status='pending'",
+            (kind, scope),
         )
         if current:
             due = min(now + debounce, current["first_at"] + max_wait)
-            if kind == "memory" and current["payload"].get("source_version", 0) > (
-                payload or {}
-            ).get("source_version", 0):
+            if (
+                kind == "memory"
+                and current["payload"].get("source_version", 0) > payload["source_version"]
+            ):
                 return
             await self._execute(
                 "UPDATE jobs SET due_at=%s,payload=%s WHERE job_id=%s",
-                (timestamp(due), Jsonb(payload or {}), current["job_id"]),
+                (timestamp(due), Jsonb(payload), current["job_id"]),
             )
         else:
             count = await self._one(
@@ -208,11 +174,40 @@ class Store:
                 raise AppError("queue_full", 503)
             await self._execute(
                 "INSERT INTO jobs(kind,scope,status,due_at,first_at,payload) VALUES(%s,%s,'pending',%s,%s,%s)",
-                (kind, scope, timestamp(now + debounce), timestamp(now), Jsonb(payload or {})),
+                (kind, scope, timestamp(now + debounce), timestamp(now), Jsonb(payload)),
             )
 
-    async def ingest(self, event, *, initial_mode, authorized, now, debounce, max_wait, capacity):
-        key, scope = event.key, event.key.scope
+    async def _insert_event(self, scope, event, status, now):
+        row = await self._one(
+            """INSERT INTO events(scope,event_id,payload_hash,payload,direction,text,status,received_at)
+               VALUES(%s,%s,%s,%s,%s,%s,%s,%s) RETURNING record_id""",
+            (
+                scope,
+                event.event_id,
+                event.payload_hash,
+                Jsonb(event.model_dump(mode="json")),
+                event.direction,
+                event.text,
+                status,
+                timestamp(now),
+            ),
+        )
+        return row["record_id"]
+
+    async def ingest(
+        self,
+        event,
+        *,
+        initial_mode,
+        authorized,
+        now,
+        debounce,
+        max_wait,
+        capacity,
+        reply_context=None,
+    ):
+        key = event.key
+        scope = key.scope
         async with self.transaction():
             existing = await self._one(
                 "SELECT record_id,payload_hash,status FROM events WHERE scope=%s AND event_id=%s",
@@ -228,7 +223,6 @@ class Store:
                 "INSERT INTO conversations(scope,channel,account_id,conversation_id,mode) VALUES(%s,%s,%s,%s,%s) ON CONFLICT (scope) DO NOTHING",
                 (scope, key.channel, key.account_id, key.conversation_id, initial_mode),
             )
-            conversation = await self._one("SELECT * FROM conversations WHERE scope=%s", (scope,))
             echo = None
             if event.origin == "bot":
                 echo = await self._one(
@@ -239,71 +233,107 @@ class Store:
             if echo:
                 status = "echo"
             elif event.direction == "outbound" or unsupported:
-                status = "handoff" if not unsupported else "unsupported"
+                status = "unsupported" if unsupported else "handoff"
                 await self._execute(
                     "UPDATE conversations SET mode='handoff',revision=revision+1 WHERE scope=%s",
                     (scope,),
                 )
                 await self._cancel([scope])
             else:
-                eligible = (
-                    authorized
-                    and conversation["mode"] == "auto"
-                    and await self._open(key)
-                    and not await self._unknown(scope)
-                )
+                state = await self._routing_state(key)
+                eligible = authorized and state["enabled"] and not state["unknown_deliveries"]
                 status = "queued" if eligible else "ignored_mode"
                 await self._execute(
                     "UPDATE conversations SET revision=revision+1 WHERE scope=%s", (scope,)
                 )
                 await self._cancel([scope], "superseded")
-            inserted = await self._one(
-                "INSERT INTO events(scope,event_id,payload_hash,payload,direction,text,status,received_at) VALUES(%s,%s,%s,%s,%s,%s,%s,%s) RETURNING record_id",
-                (
-                    scope,
-                    event.event_id,
-                    event.payload_hash,
-                    Jsonb(event.model_dump(mode="json")),
-                    event.direction,
-                    event.text,
-                    status,
-                    timestamp(now),
-                ),
-            )
-            record_id = inserted["record_id"]
-            if event.origin == "human":
-                self._writing_styles.pop(scope, None)
+            record_id = await self._insert_event(scope, event, status, now)
             if status == "queued":
+                if reply_context is not None:
+                    await self._execute(
+                        """INSERT INTO connector_replies(scope,record_id,context) VALUES(%s,%s,%s)
+                           ON CONFLICT(scope) DO UPDATE SET record_id=excluded.record_id,
+                           context=excluded.context""",
+                        (scope, record_id, reply_context),
+                    )
                 await self._enqueue(
                     "process", scope, now, debounce=debounce, max_wait=max_wait, capacity=capacity
                 )
-            return Acceptance(record_id=record_id, status=status)
+        if event.origin == "human" and scope in self._style_sources:
+            self._style_generation[scope] += 1
+            self._writing_styles.pop(scope, None)
+        return Acceptance(record_id=record_id, status=status)
+
+    async def bind_accounts(self, bindings):
+        async with self.transaction():
+            for account, installation in bindings:
+                params = (account.channel, account.account_id)
+                await self._execute(
+                    """INSERT INTO connector_accounts(channel,account_id,self_id,installation)
+                       VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+                    (*params, account.self_id, installation),
+                )
+                bound = await self._one(
+                    """SELECT self_id,installation FROM connector_accounts
+                       WHERE channel=%s AND account_id=%s""",
+                    params,
+                )
+                if (bound["self_id"], bound["installation"]) != (account.self_id, installation):
+                    raise AppError("connector_identity_changed", 409)
+
+    async def reply_context(self, intent):
+        # This check is part of an in-flight delivery, independent of the read pool.
+        async with self._writer():
+            row = await self._one(
+                """SELECT c.context FROM connector_replies c
+                   JOIN runs r ON r.scope=c.scope AND r.last_event_id=c.record_id
+                   JOIN outbox o ON o.run_id=r.run_id AND o.scope=c.scope
+                   WHERE c.scope=%s AND o.send_id=%s AND o.status='sending'""",
+                (intent.key.scope, intent.send_id),
+            )
+            return row["context"] if row else None
+
+    async def connector_cursor(self, account):
+        async with self.read() as reader:
+            row = await reader._one(
+                "SELECT position FROM connector_cursors WHERE channel=%s AND account_id=%s AND self_id=%s",
+                (account.channel, account.account_id, account.self_id),
+            )
+            return row["position"] if row else ""
+
+    async def save_connector_cursor(self, account, position):
+        async with self.transaction():
+            await self._execute(
+                """INSERT INTO connector_cursors(channel,account_id,self_id,position)
+                   VALUES(%s,%s,%s,%s) ON CONFLICT(channel,account_id,self_id)
+                   DO UPDATE SET position=excluded.position""",
+                (account.channel, account.account_id, account.self_id, position),
+            )
 
     async def conversation(self, key):
-        async with self._gate:
-            result = await self._one("SELECT * FROM conversations WHERE scope=%s", (key.scope,))
+        async with self.read() as reader:
+            result = await reader._one(
+                """SELECT c.*,
+                          (SELECT count(*) FROM outbox WHERE scope=c.scope AND status='sending') AS in_flight,
+                          EXISTS(SELECT FROM outbox WHERE scope=c.scope AND status='unknown') AS unknown_deliveries
+                   FROM conversations c WHERE c.scope=%s""",
+                (key.scope,),
+            )
             if not result:
                 raise AppError("conversation_not_found", 404)
-            result["in_flight"] = (
-                await self._one(
-                    "SELECT COUNT(*) AS n FROM outbox WHERE scope=%s AND status='sending'",
-                    (key.scope,),
-                )
-            )["n"]
-            result["unknown_deliveries"] = await self._unknown(key.scope)
             return result
 
     async def event(self, record_id):
-        async with self._gate:
-            result = await self._one("SELECT * FROM events WHERE record_id=%s", (record_id,))
+        async with self.read() as reader:
+            result = await reader._one("SELECT * FROM events WHERE record_id=%s", (record_id,))
             if not result:
                 raise AppError("event_not_found", 404)
             return result
 
     async def messages(self, key, limit=50, before=None):
-        async with self._gate:
-            rows = await self._all(
-                "SELECT * FROM events WHERE scope=%s AND record_id<%s ORDER BY record_id DESC LIMIT %s",
+        async with self.read() as reader:
+            rows = await reader._all(
+                "SELECT record_id,payload,status FROM events WHERE scope=%s AND record_id<%s ORDER BY record_id DESC LIMIT %s",
                 (key.scope, before or 9223372036854775807, limit),
             )
             return [
@@ -316,23 +346,27 @@ class Store:
             ]
 
     async def outbox(self, key, limit=50, before=None):
-        async with self._gate:
-            rows = await self._all(
+        async with self.read() as reader:
+            rows = await reader._all(
                 "SELECT * FROM outbox WHERE scope=%s AND cursor<%s ORDER BY cursor DESC LIMIT %s",
                 (key.scope, before or 9223372036854775807, limit),
             )
             return list(reversed(rows))
 
+    @staticmethod
+    async def _delivery(reader, send_id):
+        result = await reader._one("SELECT * FROM outbox WHERE send_id=%s", (send_id,))
+        if not result:
+            raise AppError("delivery_not_found", 404)
+        return result
+
     async def delivery(self, send_id):
-        async with self._gate:
-            result = await self._one("SELECT * FROM outbox WHERE send_id=%s", (send_id,))
-            if not result:
-                raise AppError("delivery_not_found", 404)
-            return result
+        async with self.read() as reader:
+            return await self._delivery(reader, send_id)
 
     async def latest_run(self, key):
-        async with self._gate:
-            return await self._one(
+        async with self.read() as reader:
+            return await reader._one(
                 "SELECT * FROM runs WHERE scope=%s ORDER BY run_seq DESC LIMIT 1", (key.scope,)
             )
 
@@ -352,31 +386,26 @@ class Store:
         return await self.conversation(key)
 
     async def change_control(self, mode, expected_revision, now, key=None):
-        scope = account_scope(key) if key else "*"
+        scope = key.account_scope if key else "*"
         async with self.transaction():
             await self._execute(
                 "INSERT INTO controls VALUES(%s,'auto',0) ON CONFLICT (scope) DO NOTHING", (scope,)
             )
-            row = await self._one("SELECT * FROM controls WHERE scope=%s", (scope,))
-            if row["revision"] != expected_revision:
-                raise AppError("revision_conflict")
-            await self._execute(
-                "UPDATE controls SET mode=%s,revision=revision+1 WHERE scope=%s", (mode, scope)
+            result = await self._one(
+                """UPDATE controls SET mode=%s,revision=revision+1
+                   WHERE scope=%s AND revision=%s RETURNING *""",
+                (mode, scope, expected_revision),
             )
+            if not result:
+                raise AppError("revision_conflict")
             conversations = await self._all(
-                "SELECT scope FROM conversations"
+                "UPDATE conversations SET revision=revision+1 RETURNING scope"
                 if key is None
-                else "SELECT scope FROM conversations WHERE channel=%s AND account_id=%s",
+                else "UPDATE conversations SET revision=revision+1 WHERE channel=%s AND account_id=%s RETURNING scope",
                 () if key is None else (key.channel, key.account_id),
             )
-            scopes = [item["scope"] for item in conversations]
-            await self._execute(
-                "UPDATE conversations SET revision=revision+1 WHERE scope=ANY(%s::text[])",
-                (scopes,),
-            )
-            await self._cancel(scopes)
+            await self._cancel([item["scope"] for item in conversations])
             await self._audit(scope, "control_changed", now, mode=mode)
-            result = await self._one("SELECT * FROM controls WHERE scope=%s", (scope,))
             result["in_flight"] = (
                 await self._one(
                     "SELECT COUNT(*) AS n FROM outbox WHERE status='sending'"
@@ -395,7 +424,7 @@ class Store:
             await self._execute(
                 "UPDATE runs SET status='interrupted',error='interrupted_generation' WHERE status='running'"
             )
-            running = await self._all("SELECT * FROM jobs WHERE status='running'")
+            running = await self._all("SELECT job_id,kind,scope FROM jobs WHERE status='running'")
             for job in running:
                 pending = await self._one(
                     "SELECT job_id FROM jobs WHERE kind=%s AND scope=%s AND status='pending'",
@@ -406,50 +435,50 @@ class Store:
                     ("cancelled" if pending else "pending", timestamp(now), job["job_id"]),
                 )
 
-    async def due_jobs(self, now):
-        async with self._gate:
-            return await self._all(
-                "SELECT * FROM jobs WHERE status='pending' AND due_at<=%s ORDER BY (kind='process') DESC,due_at,job_id LIMIT 100",
-                (timestamp(now),),
+    async def poll(
+        self, now, *, generation_slots, memory_slots, send_slots, busy, memory_busy, channel_slots
+    ):
+        """Use one autocommit statement, without borrowing context readers."""
+        async with self._writer():
+            return await self._one(
+                POLL,
+                {
+                    "now": timestamp(now),
+                    "generation_slots": generation_slots,
+                    "memory_slots": memory_slots,
+                    "send_slots": send_slots,
+                    "busy": list(busy),
+                    "memory_busy": list(memory_busy),
+                    "channels": list(channel_slots),
+                    "remaining": list(channel_slots.values()),
+                },
             )
-
-    async def claim_job(self, job_id):
-        async with self.transaction():
-            claimed = await self._one(
-                "UPDATE jobs SET status='running',attempts=attempts+1 WHERE job_id=%s AND status='pending' RETURNING job_id",
-                (job_id,),
-            )
-            return claimed is not None
 
     async def finish_job(self, job_id, *, error=None, retry_at=None):
+        # A newer pending job already covers this job's sources. Don't retry both.
         async with self.transaction():
-            job = await self._one("SELECT * FROM jobs WHERE job_id=%s", (job_id,))
-            pending = await self._one(
-                "SELECT job_id FROM jobs WHERE kind=%s AND scope=%s AND status='pending'",
-                (job["kind"], job["scope"]),
-            )
-            status = "done" if error is None else "failed"
-            if error and retry_at is not None and not pending:
-                status = "pending"
             await self._execute(
-                "UPDATE jobs SET status=%s,error=%s,due_at=%s WHERE job_id=%s",
+                """UPDATE jobs j SET error=%s, due_at=COALESCE(%s, j.due_at),
+                       status=CASE
+                           WHEN %s AND NOT EXISTS (
+                               SELECT 1 FROM jobs p
+                               WHERE p.kind=j.kind AND p.scope=j.scope AND p.status='pending'
+                           ) THEN 'pending'
+                           ELSE %s END
+                   WHERE j.job_id=%s""",
                 (
-                    status,
                     error,
-                    timestamp(retry_at if retry_at is not None else job["due_at"]),
+                    timestamp(retry_at) if retry_at is not None else None,
+                    error is not None and retry_at is not None,
+                    "done" if error is None else "failed",
                     job_id,
                 ),
             )
 
-    async def snapshot(self, key, now, limit, max_chars, *, defer_recall=False):
+    async def snapshot(self, key, now, limit, max_chars, *, defer_memories=False):
         async with self.transaction():
-            row = await self._one("SELECT * FROM conversations WHERE scope=%s", (key.scope,))
-            if (
-                not row
-                or row["mode"] != "auto"
-                or not await self._open(key)
-                or await self._unknown(key.scope)
-            ):
+            row = await self._routing_state(key)
+            if not row or not row["enabled"] or row["unknown_deliveries"]:
                 return None
             pending = await self._one(
                 "SELECT COUNT(*) AS count,MAX(record_id) AS last,"
@@ -482,60 +511,64 @@ class Store:
                     },
                 )
                 return {**snapshot, "context_overflow": True}
-            queued = await self._all(
-                "SELECT record_id,payload FROM events WHERE scope=%s AND record_id>%s "
-                "AND record_id<=%s AND status='queued' ORDER BY record_id",
-                (key.scope, row["last_processed"], pending["last"]),
+            # Deduplicate IDs before fetching JSONB. The window and anchor may
+            # include a delivery acknowledged after the newest queued event.
+            rows = await self._all(
+                """WITH selected AS (
+                       SELECT record_id FROM events
+                       WHERE scope=%(scope)s AND status='queued'
+                         AND record_id>%(after)s AND record_id<=%(last)s
+                       UNION
+                       (SELECT record_id FROM events WHERE scope=%(scope)s AND status!='echo'
+                        ORDER BY record_id DESC LIMIT %(window)s)
+                       UNION
+                       (SELECT record_id FROM events WHERE scope=%(scope)s AND status!='echo'
+                        AND direction='outbound' ORDER BY record_id DESC LIMIT 1)
+                   )
+                   SELECT record_id,payload,status FROM selected JOIN events USING(record_id)
+                   ORDER BY record_id""",
+                {
+                    "scope": key.scope,
+                    "after": row["last_processed"],
+                    "last": pending["last"],
+                    "window": limit,
+                },
             )
-            queued_by_id = {item["record_id"]: item["payload"] for item in queued}
-            recent = await self._all(
-                "SELECT record_id,CASE WHEN record_id>%s AND record_id<=%s "
-                "AND status='queued' THEN NULL ELSE payload END AS payload "
-                "FROM events WHERE scope=%s AND status!='echo' ORDER BY record_id DESC LIMIT %s",
-                (row["last_processed"], pending["last"], key.scope, limit),
-            )
-            for item in recent:
-                if item["payload"] is None:
-                    item["payload"] = queued_by_id[item["record_id"]]
+            queued = [
+                item
+                for item in rows
+                if item["status"] == "queued"
+                and row["last_processed"] < item["record_id"] <= pending["last"]
+            ]
             anchor = next(
-                (item for item in recent if item["payload"]["direction"] == "outbound"), None
+                (
+                    item["record_id"]
+                    for item in reversed(rows)
+                    if item["payload"]["direction"] == "outbound"
+                ),
+                None,
             )
-            if anchor is None:
-                anchor = await self._one(
-                    "SELECT record_id,payload FROM events WHERE scope=%s AND direction='outbound' "
-                    "AND status!='echo' ORDER BY record_id DESC LIMIT 1",
-                    (key.scope,),
-                )
-            candidates = {item["record_id"]: item["payload"] for item in recent}
-            candidates.update(queued_by_id)
-            if anchor:
-                candidates[anchor["record_id"]] = anchor["payload"]
-            if not defer_recall:
-                query = "\n".join(m["text"] for m in reversed(queued_by_id.values()))
+            if not defer_memories:
+                snapshot.update(await self._recent_memory(self, key.scope))
+                query = "\n".join(item["payload"]["text"] for item in reversed(queued))
                 snapshot["relationship_memories"] = await relationships.recall(
                     self, key.scope, query, {}
                 )
             return {
                 **snapshot,
-                "queued_event_ids": list(queued_by_id),
-                "outbound_anchor_id": anchor["record_id"] if anchor else None,
-                "messages": [
-                    {**payload, "record_id": source_id}
-                    for source_id, payload in sorted(candidates.items())
-                ],
-                "memories": await self._memories(key.scope),
-                "memory_version": row["memory_version"],
+                "queued_event_ids": [item["record_id"] for item in queued],
+                "outbound_anchor_id": anchor,
+                "messages": [{**item["payload"], "record_id": item["record_id"]} for item in rows],
                 "history_window": limit,
             }
 
     async def finish_run(self, key, snapshot, result, now, ttl, min_interval, capacity=1000):
         async with self.transaction():
-            row = await self._one("SELECT * FROM conversations WHERE scope=%s", (key.scope,))
+            row = await self._routing_state(key)
             current = (
                 row["revision"] == snapshot["revision"]
-                and row["mode"] == "auto"
-                and await self._open(key)
-                and not await self._unknown(key.scope)
+                and row["enabled"]
+                and not row["unknown_deliveries"]
             )
             if result is None and current:
                 # An unexpected child cancellation cannot acknowledge queued input.
@@ -610,30 +643,27 @@ class Store:
                 "UPDATE runs SET status='failed',error=%s WHERE run_id=%s", (error, run_id)
             )
 
-    async def pending_deliveries(self, now):
-        async with self._gate:
-            return await self._all(
-                "SELECT * FROM outbox WHERE status='pending' AND not_before<=%s ORDER BY created_at LIMIT 100",
-                (timestamp(now),),
-            )
-
-    async def claim_delivery(self, send_id, authorized, now):
+    async def claim_delivery(self, send_id, key, authorized, now):
         async with self.transaction():
-            row = await self._one("SELECT * FROM outbox WHERE send_id=%s", (send_id,))
-            if not row or row["status"] != "pending" or row["not_before"] > now:
-                return None
-            key = ConversationKey.from_scope(row["scope"])
-            conversation = await self._one(
-                "SELECT * FROM conversations WHERE scope=%s", (key.scope,)
+            row = await self._one(
+                """SELECT * FROM outbox o
+                   WHERE send_id=%s AND scope=%s AND status='pending'
+                     AND least(not_before,expires_at)<=%s
+                     AND NOT EXISTS (SELECT FROM outbox other
+                         WHERE other.scope=o.scope AND other.status='sending')""",
+                (send_id, key.scope, timestamp(now)),
             )
+            if not row:
+                return None
+            conversation = await self._routing_state(key)
             error = None
-            if not authorized or conversation["mode"] != "auto" or not await self._open(key):
+            if not authorized or not conversation["enabled"]:
                 error = "not_authorized"
             elif conversation["revision"] != row["source_revision"]:
                 error = "stale_context"
             elif now >= row["expires_at"]:
                 error = "reply_expired"
-            elif await self._unknown(key.scope):
+            elif conversation["unknown_deliveries"]:
                 return None
             if error:
                 await self._execute(
@@ -641,6 +671,16 @@ class Store:
                     (error, send_id),
                 )
                 return None
+            interval = self._settings.channel_limit(key.channel).min_interval_s
+            if interval:
+                reserved = await self._one(
+                    """INSERT INTO channel_throttles(channel,next_start) VALUES(%s,%s)
+                       ON CONFLICT(channel) DO UPDATE SET next_start=excluded.next_start
+                       WHERE channel_throttles.next_start<=%s RETURNING channel""",
+                    (key.channel, timestamp(now + interval), timestamp(now)),
+                )
+                if not reserved:
+                    return None
             await self._execute("UPDATE outbox SET status='sending' WHERE send_id=%s", (send_id,))
             return row
 
@@ -648,13 +688,10 @@ class Store:
         self, send_id, result, self_id, now, capacity=1000, reconciliation=False
     ):
         async with self.transaction():
-            row = await self._one("SELECT * FROM outbox WHERE send_id=%s", (send_id,))
-            if not row:
-                raise AppError("delivery_not_found", 404)
-            if row["status"] not in ("sending", "unknown"):
-                return row
-            await self._execute(
-                "UPDATE outbox SET status=%s,external_message_id=%s,error=%s,sent_at=CASE WHEN %s='sent' THEN %s ELSE sent_at END WHERE send_id=%s",
+            row = await self._one(
+                """UPDATE outbox SET status=%s,external_message_id=%s,error=%s,
+                          sent_at=CASE WHEN %s='sent' THEN %s ELSE sent_at END
+                   WHERE send_id=%s AND status IN ('sending','unknown') RETURNING *""",
                 (
                     result.status,
                     result.external_message_id,
@@ -664,6 +701,8 @@ class Store:
                     send_id,
                 ),
             )
+            if row is None:
+                return await self._delivery(self, send_id)
             if result.status == "sent":
                 key = ConversationKey.from_scope(row["scope"])
                 event = IncomingEvent(
@@ -675,19 +714,7 @@ class Store:
                     text=row["text"],
                     client_send_id=send_id,
                 )
-                inserted = await self._one(
-                    "INSERT INTO events(scope,event_id,payload_hash,payload,direction,text,status,received_at) VALUES(%s,%s,%s,%s,%s,%s,'sent',%s) RETURNING record_id",
-                    (
-                        key.scope,
-                        event.event_id,
-                        event.payload_hash,
-                        Jsonb(event.model_dump(mode="json")),
-                        "outbound",
-                        event.text,
-                        timestamp(now),
-                    ),
-                )
-                version = inserted["record_id"]
+                version = await self._insert_event(row["scope"], event, "sent", now)
                 await self._execute(
                     "UPDATE conversations SET revision=revision+1 WHERE scope=%s", (key.scope,)
                 )
@@ -699,7 +726,7 @@ class Store:
                 send_id=send_id,
                 status=result.status,
             )
-        return await self.delivery(send_id)
+            return row
 
     async def mock_send(self, intent, now):
         async with self.transaction():
@@ -720,11 +747,29 @@ class Store:
             return "mock-" + intent.send_id
 
     async def mock_receipt(self, send_id):
-        async with self._gate:
-            return await self._one("SELECT * FROM mock_receipts WHERE send_id=%s", (send_id,))
+        async with self.read() as reader:
+            return await reader._one("SELECT * FROM mock_receipts WHERE send_id=%s", (send_id,))
 
-    async def _memories(self, scope):
-        return await self._all("SELECT * FROM memories WHERE scope=%s ORDER BY memory_id", (scope,))
+    @staticmethod
+    async def _recent_memory(reader, scope):
+        # Preserve the version even when the last update cleared all items.
+        rows = await reader._all(
+            """SELECT c.memory_version,m.* FROM conversations c
+               LEFT JOIN memories m USING(scope)
+               WHERE c.scope=%s ORDER BY m.memory_id""",
+            (scope,),
+        )
+        version = rows[0]["memory_version"] if rows else 0
+        for item in rows:
+            del item["memory_version"]
+        return {
+            "memory_version": version,
+            "memories": [r for r in rows if r["memory_id"] is not None],
+        }
+
+    async def recent_memory(self, key):
+        async with self.read() as reader:
+            return await self._recent_memory(reader, key.scope)
 
     async def _schedule_memory(self, scope, version, now, capacity):
         try:
@@ -737,61 +782,62 @@ class Store:
             await self._audit(scope, "memory_queue_full", now)
 
     async def memories(self, key):
-        async with self._gate:
-            return await self._memories(key.scope)
+        return (await self.recent_memory(key))["memories"]
 
     async def relationship_memories(self, key, *, history=False, limit=50, before=None):
-        async with self._gate:
+        async with self.read() as reader:
             return await relationships.list_memories(
-                self, key.scope, history=history, limit=limit, before=before
+                reader, key.scope, history=history, limit=limit, before=before
             )
 
     async def relationship_timeline(self, key, *, topic=None, limit=50, before=None):
-        async with self._gate:
+        async with self.read() as reader:
             return await relationships.timeline(
-                self, key.scope, topic=topic, limit=limit, before=before
+                reader, key.scope, topic=topic, limit=limit, before=before
             )
 
     async def relationship_profile(self, key):
-        async with self._gate:
+        async with self.read() as reader:
             self_id, after = self._style_sources.get(key.scope, (None, 0))
-            return await relationships.profile(self, key.scope, self_id=self_id, after=after)
+            return await relationships.profile(reader, key.scope, self_id=self_id, after=after)
 
     async def writing_style(self, key):
         if key.scope not in self._style_sources:
             return {"state": "disabled"}
         self_id, after = self._style_sources[key.scope]
-        # Same gate as ingestion: a new manual send can never race a stale
-        # cache fill. Only aggregate statistics survive the initial read.
-        async with self._gate:
-            cached = self._writing_styles.get(key.scope)
-            if cached is None:
-                rows = await self._all(
-                    """SELECT record_id,text FROM events e JOIN conversations c USING(scope)
-                       WHERE scope=%s AND record_id>greatest(c.relationship_start,%s)
-                         AND direction='outbound' AND status='handoff'
-                         AND payload->>'origin'='human' AND payload->>'sender_id'=%s
-                         AND payload->>'client_send_id' IS NULL
-                         AND payload->>'message_type'='text' AND payload->>'conversation_type'='direct'
-                         AND char_length(text)<=240
-                       ORDER BY record_id DESC LIMIT %s""",
-                    (key.scope, after, self_id, writing_style.WINDOW),
-                )
-                history = self._style_history.get(key.scope, style_history.History())
-                live = (
-                    await self._exchanges(key.scope, self_id, after, rows[0]["record_id"])
-                    if rows
-                    else ()
-                )
-                cached = history.learn(rows, live)
-                self._writing_styles[key.scope] = cached
+        cached = self._writing_styles.get(key.scope)
+        if cached is not None:
             return deepcopy(cached)
+        # A concurrent manual send invalidates even a cache fill still in progress.
+        generation = self._style_generation[key.scope]
+        async with self.read() as reader:
+            rows = await reader._all(
+                """SELECT record_id,text FROM events e JOIN conversations c USING(scope)
+                   WHERE scope=%s AND record_id>greatest(c.relationship_start,%s)
+                     AND direction='outbound' AND status='handoff'
+                     AND payload->>'origin'='human' AND payload->>'sender_id'=%s
+                     AND payload->>'client_send_id' IS NULL
+                     AND payload->>'message_type'='text' AND payload->>'conversation_type'='direct'
+                     AND char_length(text)<=240
+                   ORDER BY record_id DESC LIMIT %s""",
+                (key.scope, after, self_id, writing_style.WINDOW),
+            )
+            history = self._style_history.get(key.scope, style_history.History())
+            live = (
+                await self._exchanges(reader, key.scope, self_id, after, rows[0]["record_id"])
+                if rows
+                else ()
+            )
+        learned = history.learn(rows, live)
+        if self._style_generation[key.scope] == generation:
+            self._writing_styles[key.scope] = learned
+        return deepcopy(learned)
 
-    async def _exchanges(self, scope, self_id, after, latest):
+    async def _exchanges(self, reader, scope, self_id, after, latest):
         # Keep *all* intervening events as barriers, including bot echoes and
         # handled inputs (a channel need not echo automated sends). Anchor the
         # window at the manual reply, so further bot traffic cannot age it out.
-        events = await self._all(
+        events = await reader._all(
             """SELECT CASE
                     WHEN payload->>'client_send_id' IS NOT NULL
                       OR payload->>'conversation_type' IS DISTINCT FROM 'direct'
@@ -813,8 +859,8 @@ class Store:
         )
 
     async def semantic_page(self, key, before, *, limit):
-        async with self._gate:
-            return await self._all(
+        async with self.read() as reader:
+            return await reader._all(
                 """SELECT memory_id,topic,content,quote FROM relationship_memories
                    WHERE scope=%s AND is_current AND status<>'retracted' AND memory_id<%s
                    ORDER BY memory_id DESC LIMIT %s""",
@@ -822,8 +868,8 @@ class Store:
             )
 
     async def recall(self, key, text, *, scores=None):
-        async with self._gate:
-            return await relationships.recall(self, key.scope, text, scores or {})
+        async with self.read() as reader:
+            return await relationships.recall(reader, key.scope, text, scores or {})
 
     async def edit_relationship_memory(self, key, change, expected_id, now):
         async with self.transaction():
@@ -838,34 +884,40 @@ class Store:
                 expected_id=expected_id,
             )
             await self._audit(key.scope, "relationship_memory_edited", now, memory_id=memory_id)
-            return memory_id
+        self._relationships_changed(key.scope)
+        return memory_id
 
     async def memory_batch(self, key, version, limit):
         """Take unprocessed sources oldest first, even when pending jobs were coalesced."""
-        async with self._gate:
-            state = await self._one(
+        async with self.read() as reader:
+            state = await reader._one(
                 "SELECT memory_version,relationship_start FROM conversations WHERE scope=%s",
                 (key.scope,),
             )
             if state["memory_version"] >= version:
                 return None
             after = max(state["memory_version"], state["relationship_start"])
-            fresh = await self._all(
-                f"""SELECT record_id, payload, received_at FROM events
+            # Look ahead by one ID to distinguish a full final batch from a backlog.
+            fresh = await reader._all(
+                f"""SELECT record_id FROM events
                     WHERE scope=%s AND record_id>%s AND record_id<=%s
                       AND {relationships.ELIGIBLE_SOURCE}
-                    ORDER BY record_id LIMIT 41""",
-                (key.scope, after, version),
+                    ORDER BY record_id LIMIT %s""",
+                (key.scope, after, version, MEMORY_BATCH_SIZE + 1),
             )
-            end = fresh[39]["record_id"] if len(fresh) > 40 else version
-            fresh = fresh[:40]
-            rows = await self._all(
-                "SELECT record_id,payload,received_at FROM events WHERE scope=%s AND record_id<=%s "
-                "AND status!='echo' ORDER BY record_id DESC LIMIT %s",
-                (key.scope, end, limit),
+            ids = [row["record_id"] for row in fresh[:MEMORY_BATCH_SIZE]]
+            end = ids[-1] if len(fresh) > MEMORY_BATCH_SIZE else version
+            rows = await reader._all(
+                """WITH selected AS (
+                       (SELECT record_id FROM events WHERE scope=%s AND record_id<=%s
+                        AND status!='echo' ORDER BY record_id DESC LIMIT %s)
+                       UNION SELECT unnest(%s::bigint[])
+                   )
+                   SELECT record_id,payload,received_at FROM selected JOIN events USING(record_id)
+                   ORDER BY record_id""",
+                (key.scope, end, limit, ids),
             )
-            merged = {row["record_id"]: row for row in [*rows, *fresh]}
-            return end, [merged[i] for i in sorted(merged)], [row["record_id"] for row in fresh]
+            return end, rows, ids
 
     async def save_memories(self, key, version, items, now, *, changes=()):
         async with self.transaction():
@@ -914,15 +966,17 @@ class Store:
                 "UPDATE conversations SET memory_version=%s WHERE scope=%s", (version, key.scope)
             )
 
+        self._relationships_changed(key.scope)
+
     async def status(self):
-        async with self._gate:
+        async with self.read() as reader:
             return {
-                "conversations": await self._all("SELECT * FROM conversations"),
-                "controls": await self._all("SELECT * FROM controls"),
-                "jobs": await self._all(
+                "conversations": await reader._all("SELECT * FROM conversations"),
+                "controls": await reader._all("SELECT * FROM controls"),
+                "jobs": await reader._all(
                     "SELECT status,COUNT(*) AS count FROM jobs GROUP BY status"
                 ),
-                "deliveries": await self._all(
+                "deliveries": await reader._all(
                     "SELECT status,COUNT(*) AS count FROM outbox GROUP BY status"
                 ),
             }

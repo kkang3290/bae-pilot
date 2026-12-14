@@ -6,6 +6,7 @@ from bae_pilot.agents.schemas import (
     Evidence,
     MemoryItem,
     MemoryUpdate,
+    PlanningResult,
     RelationshipChange,
     ReviewResult,
     StrategyResult,
@@ -275,8 +276,8 @@ class FakeProvider:
             for m in context["messages"]
             if m["direction"] == "inbound" and m["message_type"] == "text"
         ]
-        if role == "understanding":
-            return UnderstandingResult(
+        if role in ("understanding", "plan"):
+            understanding = UnderstandingResult(
                 facts=[
                     Evidence(
                         statement="对方表示：" + m["text"][:980], source_event_ids=[m["record_id"]]
@@ -285,12 +286,17 @@ class FakeProvider:
                 ],
                 unknowns=["对方未明确说明希望倾听还是获得建议"],
             )
-        if role in ("strategy", "talk"):
+            if role == "understanding":
+                return understanding
+        if role in ("plan", "strategy", "talk"):
             ids = set(context["current_turn_ids"])
             text = "\n".join(m["text"] for m in peer if m["record_id"] in ids)
             goal, personalized = _demo_strategy(context, text)
-            if role == "strategy":
-                return StrategyResult(goal=goal, avoid=["虚构原因", "未经确认的新承诺"])
+            if role in ("strategy", "plan"):
+                strategy = StrategyResult(goal=goal, avoid=["虚构原因", "未经确认的新承诺"])
+                if role == "plan":
+                    return PlanningResult(understanding=understanding, strategy=strategy)
+                return strategy
             return TalkResult(
                 reply=_demo_recall(context, text)
                 or _demo_voice(context, text, personalized)

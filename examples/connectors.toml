@@ -1,0 +1,175 @@
+# 复制到 .runtime/connectors.toml 后编辑。所有 ID 仅作示例，请替换。
+# 默认只列出一个 Telegram 账号。改用其他平台时删除这一组，取消所需两段的注释。
+# 同一平台多个账号需分别设置 account_id 和 env_prefix。密钥只从进程环境读取。
+# paused 只决定新会话的初始模式。即使使用 fake，切到 auto 也会真实发送。
+# 详见 docs/connectors.md
+provider = "fake"
+
+# telegram    BP_TG_TOKEN  BP_TG_SECRET
+[[accounts]]
+channel = "telegram"
+account_id = "work"
+self_id = "123456"
+env_prefix = "BP_TG"
+
+[[conversations]]
+channel = "telegram"
+account_id = "work"
+conversation_id = "257"
+mode = "paused"
+
+# wechat    BP_WX_TOKEN
+# [[accounts]]
+# channel = "wechat"
+# account_id = "work"
+# self_id = "bot@im.bot"
+# env_prefix = "BP_WX"
+
+# [[conversations]]
+# channel = "wechat"
+# account_id = "work"
+# conversation_id = "peer@im.wechat"
+# mode = "paused"
+
+# wecom    BP_WECOM_SECRET  BP_WECOM_VERIFY_TOKEN  BP_WECOM_AES_KEY  BP_WECOM_AGENT_ID
+# [[accounts]]
+# channel = "wecom"
+# account_id = "work"
+# self_id = "wwexample"
+# env_prefix = "BP_WECOM"
+
+# [[conversations]]
+# channel = "wecom"
+# account_id = "work"
+# conversation_id = "staff-123"
+# mode = "paused"
+
+# qq    BP_QQ_SECRET
+# [[accounts]]
+# channel = "qq"
+# account_id = "work"
+# self_id = "12345678"
+# env_prefix = "BP_QQ"
+
+# [[conversations]]
+# channel = "qq"
+# account_id = "work"
+# conversation_id = "USER_OPENID"
+# mode = "paused"
+
+# feishu    BP_FEISHU_SECRET  BP_FEISHU_VERIFY_TOKEN  BP_FEISHU_ENCRYPT_KEY
+# [[accounts]]
+# channel = "feishu"
+# account_id = "work"
+# self_id = "cli_example"
+# env_prefix = "BP_FEISHU"
+
+# [[conversations]]
+# channel = "feishu"
+# account_id = "work"
+# conversation_id = "oc_example"
+# mode = "paused"
+
+# lark    BP_LARK_SECRET  BP_LARK_VERIFY_TOKEN  BP_LARK_ENCRYPT_KEY
+# [[accounts]]
+# channel = "lark"
+# account_id = "work"
+# self_id = "cli_example"
+# env_prefix = "BP_LARK"
+
+# [[conversations]]
+# channel = "lark"
+# account_id = "work"
+# conversation_id = "oc_example"
+# mode = "paused"
+
+# dingtalk    BP_DING_SECRET
+# [[accounts]]
+# channel = "dingtalk"
+# account_id = "work"
+# self_id = "dingexample"
+# env_prefix = "BP_DING"
+
+# [[conversations]]
+# channel = "dingtalk"
+# account_id = "work"
+# conversation_id = "staff-123"
+# mode = "paused"
+
+# discord    BP_DISCORD_TOKEN
+# [[accounts]]
+# channel = "discord"
+# account_id = "work"
+# self_id = "123456789012345678"
+# env_prefix = "BP_DISCORD"
+
+# [[conversations]]
+# channel = "discord"
+# account_id = "work"
+# conversation_id = "234567890123456789"
+# mode = "paused"
+
+# slack    BP_SLACK_TOKEN  BP_SLACK_SECRET  BP_SLACK_TEAM_ID
+# [[accounts]]
+# channel = "slack"
+# account_id = "work"
+# self_id = "UBOT"
+# env_prefix = "BP_SLACK"
+
+# [[conversations]]
+# channel = "slack"
+# account_id = "work"
+# conversation_id = "DROOM"
+# mode = "paused"
+
+# line    BP_LINE_TOKEN  BP_LINE_SECRET
+# [[accounts]]
+# channel = "line"
+# account_id = "work"
+# self_id = "Ubot"
+# env_prefix = "BP_LINE"
+
+# [[conversations]]
+# channel = "line"
+# account_id = "work"
+# conversation_id = "Upeer"
+# mode = "paused"
+
+# whatsapp    BP_WA_TOKEN  BP_WA_SECRET  BP_WA_VERIFY_TOKEN
+# [[accounts]]
+# channel = "whatsapp"
+# account_id = "work"
+# self_id = "123456789"
+# env_prefix = "BP_WA"
+
+# [[conversations]]
+# channel = "whatsapp"
+# account_id = "work"
+# conversation_id = "15550100123"
+# mode = "paused"
+
+# messenger    BP_FB_TOKEN  BP_FB_SECRET  BP_FB_VERIFY_TOKEN
+# [[accounts]]
+# channel = "messenger"
+# account_id = "work"
+# self_id = "123456789"
+# env_prefix = "BP_FB"
+
+# [[conversations]]
+# channel = "messenger"
+# account_id = "work"
+# conversation_id = "234567890"
+# mode = "paused"
+
+# instagram    BP_IG_TOKEN  BP_IG_SECRET  BP_IG_VERIFY_TOKEN
+# [[accounts]]
+# channel = "instagram"
+# account_id = "work"
+# self_id = "123456789"
+# env_prefix = "BP_IG"
+
+# [[conversations]]
+# channel = "instagram"
+# account_id = "work"
+# conversation_id = "234567890"
+# mode = "paused"

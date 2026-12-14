@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse
 from pydantic import Field
 from starlette.exceptions import HTTPException
 
+from bae_pilot import __version__
 from bae_pilot.agents.schemas import RelationshipChange
 from bae_pilot.domain import AppError, Contract, ConversationKey, Identifier, IncomingEvent, Mode
 from bae_pilot.services.runtime import Runtime
@@ -129,14 +130,14 @@ class RequestBoundary:
             await response(scope, receive, secure_send)
 
 
-def create_app(settings, *, start_worker=True):
+def create_app(settings, *, start_worker=True, connector_transport=None):
     token = settings.api_token.get_secret_value() if settings.api_token else ""
     if len(token) < 16 or token == "replace-with-a-random-local-token":
         raise AppError("api_token_required", 400)
 
     @asynccontextmanager
     async def lifespan(app):
-        runtime = Runtime(settings)
+        runtime = Runtime(settings, connector_transport=connector_transport)
         await runtime.start(worker=start_worker)
         app.state.runtime = runtime
         try:
@@ -146,7 +147,7 @@ def create_app(settings, *, start_worker=True):
 
     app = FastAPI(
         title="BaePilot",
-        version="0.1.0",
+        version=__version__,
         lifespan=lifespan,
         docs_url=None,
         redoc_url=None,
@@ -198,6 +199,12 @@ def create_app(settings, *, start_worker=True):
     async def health():
         return {"status": "ok", "mode": "local", "provider": settings.provider}
 
+    # Only publish these platform-authenticated paths through the HTTPS proxy.
+    @app.get("/webhooks/v1/{channel}/{account_id}")
+    @app.post("/webhooks/v1/{channel}/{account_id}")
+    async def webhook(channel: Identifier, account_id: Identifier, request: Request):
+        return await request.app.state.runtime.platforms.webhook(channel, account_id, request)
+
     api = APIRouter(prefix="/api/v1", dependencies=[Depends(authenticate)])
 
     @api.get("/openapi.json")
@@ -206,9 +213,11 @@ def create_app(settings, *, start_worker=True):
 
     @api.get("/connectors")
     async def connectors(request: Request):
+        runtime = request.app.state.runtime
         return {
             "data": [
-                c.capabilities.model_dump() for c in request.app.state.runtime.connectors.values()
+                runtime.connectors["mock"].capabilities.model_dump(),
+                *runtime.platforms.report(),
             ]
         }
 

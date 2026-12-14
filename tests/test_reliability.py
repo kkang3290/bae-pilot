@@ -2,16 +2,16 @@ import asyncio
 
 import pytest
 
+from bae_pilot.agents.schemas import MemoryItem, ReviewResult, TalkResult
 from bae_pilot.config import Settings
+from bae_pilot.connectors.mock import MockConnector
 from bae_pilot.domain import AppError, Capabilities, DeliveryResult, SendIntent
 from bae_pilot.models.fake import FakeProvider
 from bae_pilot.services.runtime import Runtime
-from tests.helpers import RecordingProvider, message, running
+from tests.helpers import Clock, RecordingProvider, message, running, start_sends
 
 
 async def test_trailing_greeting_cannot_bypass_review_of_earlier_queued_message(db_config):
-    from bae_pilot.agents.schemas import ReviewResult
-
     provider = RecordingProvider(review=[ReviewResult(verdict="handoff", reason="需要本人决定")])
     async with running(db_config, provider=provider, context_message_limit=1) as r:
         first = await r.ingest(message("你能保证以后再也不这样吗？我很失望。"))
@@ -27,8 +27,6 @@ async def test_trailing_greeting_cannot_bypass_review_of_earlier_queued_message(
 
 
 async def test_rewrite_can_respect_a_request_for_silence_without_disabling_next_turn(db_config):
-    from bae_pilot.agents.schemas import ReviewResult, TalkResult
-
     provider = RecordingProvider(
         talk=[TalkResult(reply="要聊聊吗？"), TalkResult(action="no_reply")],
         review=[ReviewResult(verdict="revise", reason="对方明确表示不用回")],
@@ -48,8 +46,6 @@ async def test_rewrite_can_respect_a_request_for_silence_without_disabling_next_
 
 
 async def test_short_path_can_escalate_without_sending_its_initial_draft(db_config):
-    from bae_pilot.agents.schemas import TalkResult
-
     class Escalate(FakeProvider):
         async def complete(self, role, context, schema):
             if role == "talk" and "strategy" not in context:
@@ -105,8 +101,6 @@ async def test_memory_failure_cannot_undo_successful_send(db_config):
 
 
 async def test_old_memory_cannot_overwrite_newer_and_evidence_is_scoped(runtime):
-    from bae_pilot.agents.schemas import MemoryItem
-
     incoming = message()
     accepted = await runtime.ingest(incoming)
     await runtime.drain()
@@ -139,7 +133,7 @@ async def test_crash_during_send_recovers_unknown_without_resending(db_config, a
     send_id = await r.store.finish_run(
         incoming.key, snapshot, result.model_dump(), r.clock(), 60, 0
     )
-    row = await r.store.claim_delivery(send_id, True, r.clock())
+    row = await r.store.claim_delivery(send_id, incoming.key, True, r.clock())
     if accepted_by_channel:
         await r.connectors["mock"].send(
             SendIntent(
@@ -165,8 +159,6 @@ async def test_crash_during_send_recovers_unknown_without_resending(db_config, a
 
 
 async def test_pause_reports_already_started_send_and_blocks_later_claims(db_config):
-    from bae_pilot.connectors.mock import MockConnector
-
     entered, release = asyncio.Event(), asyncio.Event()
     async with running(db_config) as r:
 
@@ -179,7 +171,7 @@ async def test_pause_reports_already_started_send_and_blocks_later_claims(db_con
         r.connectors["mock"] = SlowTransport(r.store)
         incoming = message()
         await r.ingest(incoming)
-        await r.tick()
+        await start_sends(r)
         await asyncio.wait_for(entered.wait(), 2)
         current = await r.store.conversation(incoming.key)
         paused = await r.change_mode(incoming.key, "paused", current["revision"])
@@ -192,12 +184,6 @@ async def test_pause_reports_already_started_send_and_blocks_later_claims(db_con
 
 
 async def test_rate_limit_uses_all_connector_acknowledgements_not_mock_receipts(db_config):
-    class Clock:
-        value = 1000.0
-
-        def __call__(self):
-            return self.value
-
     class OtherTransport:
         capabilities = Capabilities(channel="mock", available=True, send_text=True)
 
@@ -205,23 +191,16 @@ async def test_rate_limit_uses_all_connector_acknowledgements_not_mock_receipts(
             return DeliveryResult(status="sent", external_message_id="external-" + intent.send_id)
 
     clock = Clock()
-    r = Runtime(
-        Settings(**db_config, debounce_s=0, min_send_interval_s=10),
-        clock=clock,
-    )
-    await r.start(worker=False)
-    r.connectors["mock"] = OtherTransport()
-    try:
+    async with running(db_config, min_send_interval_s=10, clock=clock) as r:
+        r.connectors["mock"] = OtherTransport()
         await r.ingest(message())
         await r.drain()
         await r.ingest(message(event_id="two"))
         await r.drain()
         assert [x["status"] for x in await r.store.outbox(message().key)] == ["sent", "pending"]
-        clock.value += 10
+        clock.advance(10)
         await r.drain()
         assert [x["status"] for x in await r.store.outbox(message().key)] == ["sent", "sent"]
-    finally:
-        await r.close()
 
 
 async def test_outbound_anchor_outside_window_is_retained_and_echo_is_excluded(db_config):
@@ -253,8 +232,6 @@ async def test_outbound_anchor_outside_window_is_retained_and_echo_is_excluded(d
 
 
 async def test_late_send_acknowledgement_is_visible_beyond_queued_watermark(db_config):
-    from bae_pilot.connectors.mock import MockConnector
-
     entered, release = asyncio.Event(), asyncio.Event()
     provider = RecordingProvider()
     async with running(db_config, provider=provider) as r:
@@ -269,7 +246,7 @@ async def test_late_send_acknowledgement_is_visible_beyond_queued_watermark(db_c
         r.connectors["mock"] = SlowFirstSend(r.store)
         try:
             await r.ingest(message())
-            await r.tick()
+            await start_sends(r)
             await asyncio.wait_for(entered.wait(), 5)
             current = await r.ingest(message(event_id="while-sending"))
             release.set()

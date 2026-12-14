@@ -33,9 +33,10 @@ def terms(text):
     """Adjacent Han characters and whole words, with bounded work for a large turn."""
 
     def tokens():
-        for word in re.findall(
+        for match in re.finditer(
             r"[\u3400-\u9fff]+|[^\W_\u3400-\u9fff]+", unicodedata.normalize("NFKC", text).casefold()
         ):
+            word = match[0]
             if "\u3400" <= word[0] <= "\u9fff" and len(word) > 1:
                 for i in range(len(word) - 1):
                     yield word[i : i + 2]

@@ -6,7 +6,8 @@ from typing import Annotated, Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
-Identifier = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_.:@-]{1,128}$")]
+IDENTIFIER_PATTERN = r"^[A-Za-z0-9_.:@-]{1,128}$"
+Identifier = Annotated[str, StringConstraints(pattern=IDENTIFIER_PATTERN)]
 Mode = Literal["auto", "paused", "handoff", "stopped"]
 
 
@@ -27,10 +28,16 @@ class ConversationKey(Contract):
     conversation_id: Identifier
 
     @property
+    def identity(self) -> tuple[str, str, str]:
+        return self.channel, self.account_id, self.conversation_id
+
+    @property
+    def account_scope(self) -> str:
+        return json.dumps([self.channel, self.account_id], separators=(",", ":"))
+
+    @property
     def scope(self) -> str:
-        return json.dumps(
-            [self.channel, self.account_id, self.conversation_id], separators=(",", ":")
-        )
+        return json.dumps(self.identity, separators=(",", ":"))
 
     @classmethod
     def from_scope(cls, scope: str) -> "ConversationKey":
@@ -47,7 +54,7 @@ class IncomingEvent(Contract):
     sender_id: Identifier
     direction: Literal["inbound", "outbound"] = "inbound"
     origin: Literal["peer", "bot", "human", "unknown"] = "peer"
-    message_type: Literal["text", "image", "voice"] = "text"
+    message_type: Literal["text", "image", "voice", "unsupported"] = "text"
     conversation_type: Literal["direct", "group"] = "direct"
     text: str = Field(default="", max_length=4000)
     occurred_at: AwareDatetime | None = None

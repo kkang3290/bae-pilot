@@ -2,51 +2,21 @@
 
 from copy import deepcopy
 
-from bae_pilot.config import ConversationRule
-from tests.helpers import RecordingProvider, message, running
-
-SUBJECTS = [
-    "我刚下班",
-    "路上有点堵",
-    "马上回来",
-    "刚吃过饭",
-    "我记住了",
-    "睡个午觉",
-    "出门买花",
-    "风好大",
-]
-CASUAL = [f"嗯嗯\n{s}呀～🌷" for s in SUBJECTS]
-
-
-async def manual(r, samples, prefix="manual", **fields):
-    events = []
-    for i, text in enumerate(samples):
-        event = message(
-            text,
-            **{
-                "sender_id": "self",
-                "direction": "outbound",
-                "origin": "human",
-                "event_id": f"{prefix}-{i}",
-                **fields,
-            },
-        )
-        await r.ingest(event)
-        events.append(event)
-    return events
-
-
-async def resume(r):
-    key = message().key
-    state = await r.store.conversation(key)
-    assert state["mode"] == "handoff"
-    await r.change_mode(key, "auto", state["revision"])
-
-
-async def ask(r, name, text):
-    await r.ingest(message(text, event_id=name))
-    await r.drain()
-    return (await r.store.outbox(message().key))[-1]["text"]
+from bae_pilot.config import Account, ConversationRule
+from bae_pilot.models.context import context_chars
+from tests.helpers import (
+    CASUAL,
+    SUBJECTS,
+    RecordingProvider,
+    ask,
+    inputs,
+    manual,
+    message,
+    pack,
+    raw,
+    resume,
+    running,
+)
 
 
 async def test_style_changes_real_reply_after_manual_handoff_and_survives_restart(db_config):
@@ -178,9 +148,6 @@ async def test_explicit_style_and_current_requests_take_precedence(db_config):
 
 
 def test_style_is_optional_never_adds_evidence_and_does_not_overflow_context():
-    from bae_pilot.models.context import context_chars
-    from tests.test_context import inputs, pack, raw
-
     style = {
         "scene": "chat",
         "sample_size": 15,
@@ -249,8 +216,6 @@ async def test_markers_require_repeated_evidence_and_sample_window_is_bounded(ru
 
 
 async def test_rebinding_self_id_never_learns_from_former_account(db_config):
-    from bae_pilot.config import Account
-
     async with running(db_config) as r:
         await manual(r, CASUAL)
         assert (await r.writing_style(message().key))["state"] == "ready"

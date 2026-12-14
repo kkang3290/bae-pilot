@@ -4,14 +4,8 @@ import pytest
 
 from bae_pilot.agents.schemas import RelationshipChange
 from bae_pilot.domain import AppError
-from tests.helpers import RecordingProvider, message, running
-from tests.test_relationship_memory import change
-
-
-async def say(r, name, text):
-    accepted = await r.ingest(message(text, event_id=name))
-    await r.drain()
-    return accepted.record_id
+from bae_pilot.models.context import context_chars
+from tests.helpers import RecordingProvider, change, inputs, message, pack, raw, running, say
 
 
 def preferences(context):
@@ -237,9 +231,6 @@ async def test_negative_request_never_becomes_advice(runtime, negative):
 
 
 def test_projected_profile_shares_memory_budget_and_protects_current_turn():
-    from bae_pilot.models.context import context_chars
-    from tests.test_context import inputs, pack, raw
-
     entry = {
         "source_event_id": 1,
         "source_time": 1000,

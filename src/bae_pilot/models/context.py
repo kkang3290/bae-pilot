@@ -13,6 +13,7 @@ logger = logging.getLogger(__name__)
 
 MESSAGE_FIELDS = ("record_id", "direction", "origin", "message_type", "text")
 ROLE_INPUTS = {
+    "plan": (),
     "understanding": (),
     "strategy": ("understanding",),
     "talk": ("understanding", "strategy"),
@@ -30,7 +31,7 @@ VOICE_FIELDS = (
     "emojis",
 )
 STYLE_HINTS = (
-    ("reply_pattern", ("strategy", "talk", "review"), ("scene", "moves", "humor"), 192),
+    ("reply_pattern", ("plan", "strategy", "talk", "review"), ("scene", "moves", "humor"), 192),
     ("writing_style", ("talk", "review"), VOICE_FIELDS, 512),
 )
 

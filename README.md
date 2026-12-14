@@ -1,13 +1,14 @@
 # BaePilot
 
-**全自动情感 Talk Agent 的本地优先基础框架。**
+**简体中文** · [English](README.en.md)
 
-Less guessing. More understanding. 少一点瞎猜，多一点理解。
+**一个本地优先的情感对话 Agent 框架。**
 
-本仓库将情感理解、沟通策略、表达、审核和记忆分工，通过 LangGraph 编排；正常情况下向已授权会话自动回复，不需要逐条审批。
+少一点瞎猜，多一点理解。
 
-> **当前运行边界：Mock 渠道 + Fake 模型 + PostgreSQL。个人微信仅预留接口，尚未接入。**
-> 合成流程测试不是情感效果评测，也不是微信兼容性验证。不要把真实私人聊天放入演示或测试。
+BaePilot 通过 LangGraph 协调情感理解、沟通策略、回复生成和审核，在后台更新记忆。开启自动模式后，Agent 会在已授权的会话中直接回复，无需逐条审批。
+
+> **默认使用 Mock 渠道、Fake 模型和 PostgreSQL。** 另有 [13 个外部聊天渠道](docs/connectors.md)可按账号启用，支持机器人和企业应用的一对一文本收发。当前仅用合成消息和模拟平台网络验收。请勿将真实私人聊天用于演示或测试。
 
 ## 快速开始
 
@@ -19,7 +20,7 @@ Python 3.11+，**推荐 Python 3.14**（当前在 macOS arm64 / 3.14.10 验收�
 uv sync --locked --all-extras
 ```
 
-有 Docker Compose 时，可启动**仅供合成开发/测试**的数据库：
+有 Docker Compose 时，可启动**仅供合成数据开发和测试**的数据库。首次启动时生成并妥善保存密码，以后使用同一数据卷时沿用该密码。
 
 ```bash
 export BAEPILOT_POSTGRES_PASSWORD="$(uv run --locked python -c 'import secrets; print(secrets.token_hex(24))')"
@@ -36,21 +37,28 @@ uv run --locked baepilot demo
 
 `demo` 使用新建的临时 PostgreSQL schema 和合成消息，检查自动回复、复杂路径、事件去重、人工接管和未知投递核对；退出前核对所有权标记并清理自己的 schema，不读写正式业务 schema。它只读取数据库 URL，不继承外部模型配置。数据库不可用时明确失败，不使用替代存储。
 
+## 接入聊天软件
+
+- 微信 iLink、企业微信、QQ 机器人、飞书、Lark、钉钉。
+- Telegram、Discord、Slack、LINE、WhatsApp Business、Messenger、Instagram 专业账号。
+
+从[账号配置模板](examples/connectors.toml)选择需要的渠道，按[接入指南](docs/connectors.md)设置凭据和精确会话白名单。微信 iLink、钉钉、Discord 使用出站连接，其余渠道需单独配置 HTTPS 回调。[默认配置](config.example.toml)只启用 Mock。外部渠道建议先用 `paused` 核对测试会话，**切到 `auto` 后即使使用 Fake 也会真实发消息**。
+
 ## 长期关系记忆
 
 除了近期对话快照，BaePilot 会按会话保存双方的重要经历、各自的偏好、约定和明确表达的感受。询问过去时，可以对照同一件事前后的原话。询问两人一路走来的经历时，会按时间挑选共同经历。可通过[关系时间线](docs/relationship-memory.md#关系时间线)核对日期、陈述者和原文。模型仍可能漏记或误解，可通过管理 API 查证和补记。
 
-**旧库升级**请先停止服务并备份，再执行下方的 `init-db`。v1、v2 升级到 v3 都不会批量分析已有聊天。新库直接初始化为 v3。详见[设计、离线示例和手动补记](docs/relationship-memory.md)。
+**旧库升级**请先停止服务并备份，再执行下方的 `init-db`。v1 至 v4 升级到 v5 会保留历史数据，不会批量分析已有聊天。新库直接初始化为 v5。详见[设计、离线示例和手动补记](docs/relationship-memory.md)。
 
 ### 动态关系画像
 
 Agent 会区分日常安慰、双方分歧和一次性的沟通要求。例如，对方平时希望先听他说完，今天明确要建议，本轮就按今天的要求来。下次他没有另说时，仍可参考原来的偏好。
 
-画像从已有 v3 偏好和双方真实发言生成，沿用原话、版本、更正与撤回机制。无需新增迁移或对话模型调用。详见[画像设计、查询与离线示例](docs/relationship-profile.md)。
+画像从已有偏好和双方真实发言生成，沿用原话、版本、更正与撤回机制。无需新增迁移或对话模型调用。详见[画像设计、查询与离线示例](docs/relationship-profile.md)。
 
 ### 个性化语言风格和回应习惯
 
-Agent 可以从同一会话里本人手动发出的消息学习措辞，也会结合对方上文，观察你平时怎么接梗、怎么安慰、怎么陪人做选择。比如有人习惯先问「你更看重什么」，有人更常先比较利弊，再提一个小实验。新习惯权重更高。已有 v3 库可以直接使用，无需额外模型调用。
+Agent 可以从同一会话里本人手动发出的消息学习措辞，也会结合对方上文，观察你平时怎么接梗、怎么安慰、怎么陪人做选择。比如有人习惯先问「你更看重什么」，有人更常先比较利弊，再提一个小实验。新习惯权重更高。学习过程无需额外模型调用。
 
 在仓库根目录执行下面的命令，可以对比两组不同聊天记录对同一句「我又赖床了哈哈」的影响，再看遇到委屈和选择题时怎么回应。预览使用合成数据和 Fake，无需数据库，也不会发消息。
 
@@ -85,7 +93,7 @@ uv run --locked --extra semantic baepilot --config config.example.toml serve
 另一个终端在设置相同 token 后提交消息：
 
 ```bash
-curl -sS -X POST http://127.0.0.1:8765/api/v1/mock/events \
+curl -i -sS -X POST http://127.0.0.1:8765/api/v1/mock/events \
   -H "Authorization: Bearer $BAEPILOT_API_TOKEN" \
   -H 'Content-Type: application/json' \
   --data-binary @examples/message.json
@@ -95,7 +103,15 @@ curl -sS \
   http://127.0.0.1:8765/api/v1/channels/mock/accounts/demo-account/conversations/demo-chat/outbox
 ```
 
-接收返回 `202` 只表示已入库；沿返回的 `Location` 查询处理状态。连续消息默认等待约 0.5 秒静默窗口再处理，最多合并约 2 秒。重复提交相同事件不会再次回复；需要新测试消息时更换 `event_id`。
+返回 `202` 表示事件已入库，可通过响应头中的 `Location` 查询处理状态。连续消息默认等待约 0.5 秒静默窗口再处理，最多合并约 2 秒。如果发件箱暂时为空，等处理完成后再执行一次 GET 请求。重复提交相同事件不会再次回复。需要新测试消息时更换 `event_id`。
+
+## 运行架构
+
+[架构图](docs/architecture.md#分层)展示了同一进程内的三组并发任务。默认允许同时生成 4 个回复、发送 8 条消息、更新 2 个会话的记忆。慢发送占用发送名额，其他会话仍可生成。一个会话内，下一轮生成要等上次在途发送的结果写回，记忆更新按来源顺序推进。
+
+- 近期记忆快照、长期记忆检索、关系画像和写作风格并行读取。PostgreSQL 默认最多使用 5 条连接，其中 1 条负责实例锁和写入，最多 4 条只读。
+- `planning_mode = "auto"` 时，Anthropic 将理解和策略合并为一次规划，常规深度回复依次调用规划、表达和独立审核。Fake 默认分开执行，设置为 `"combined"` 可离线验证合并路径。
+- 各平台可单独设置发送并发和最小认领间隔。限流状态随数据库保存，详见[调度配置](docs/configuration.md#平台发送限额)。
 
 ## 框架包含什么
 
@@ -104,10 +120,10 @@ curl -sS \
 - PostgreSQL 事件、会话修订号、持久任务、运行记录、Outbox、带来源的记忆、审计和 Mock 回执。
 - 原生 JSONB、BIGINT identity/来源数组、TIMESTAMPTZ、短事务和会话级实例锁。
 - 精确会话白名单、自动回复、暂停、停止、本人接管、自身回声过滤。
-- 连续消息合并，同会话串行处理。新消息或接管会打断旧轮生成，发送前仍校验修订号。
+- 连续消息合并，同会话按顺序生成、发送和记录回执。新消息或接管会打断旧轮生成，发送前仍校验修订号。
 - 分角色上下文投影、按预算整条折叠历史、完整保护当前消息/近期快照/事实证据，确定性超限不重试。
 - 未知投递阻塞与核对，不把超时当成可直接重发的失败。
-- Mock Connector、明确不可用的微信边界、Fake Provider、显式启用的 Anthropic Provider。
+- Mock 和 13 个按账号启用的外部 Connector、Fake Provider、显式启用的 Anthropic Provider。
 - 本地管理 API、CLI、合成演示和真实 PostgreSQL 行为测试。
 
 Memory 同一次后台调用可以同时产出近期快照和长期变更。积压时按来源分批，可能增加后台请求。前台与后台共用本地混合检索。存储与迁移见 [数据库与记忆](docs/database.md)。
@@ -116,7 +132,7 @@ Memory 同一次后台调用可以同时产出近期快照和长期变更。积�
 
 ## 真实模型是显式选项
 
-默认 `provider=fake`。仅存在 `ANTHROPIC_API_KEY` 不会启用模型调用。配置 `BAEPILOT_PROVIDER=anthropic` 后才会通过官方 SDK 调用；默认模型是 `claude-opus-5-5`，不是 Claude Agent SDK。
+默认 `provider=fake`。仅设置 `ANTHROPIC_API_KEY` 不会启用模型调用。要启用 Anthropic，请设置 `BAEPILOT_PROVIDER=anthropic`，并在启动服务时为 `uv run` 加上 `--extra anthropic` 或 `--all-extras`。项目通过官方 Anthropic Python SDK 调用模型，默认模型为 `claude-opus-5-5`。
 
 启用后会向模型服务发送必要聊天上下文，并产生费用。服务端 refusal fallback 默认启用，可在配置中关闭，可能使用回退模型并产生相应费用。测试不做真实付费调用；不能将 SDK 离线契约测试描述为真实模型已联调。
 
@@ -143,10 +159,12 @@ uv run --locked baepilot demo
 |---|---|
 | [架构](docs/architecture.md) | 分层、状态机、持久化与恢复 |
 | [长期关系记忆](docs/relationship-memory.md) | 保存经历、偏好、约定，检索、补记和更正 |
+| [动态关系画像](docs/relationship-profile.md) | 按对话场景应用偏好，核对原话与更正记录 |
+| [语言风格与回应习惯](docs/writing-style.md) | 导入聊天样例、预览风格与控制学习范围 |
 | [数据库与记忆](docs/database.md) | PostgreSQL、事务/锁、图数据库区别、记忆限制 |
 | [Agent](docs/agents.md) | 角色、输出、路由与记忆 |
 | [上下文管理](docs/context.md) | 分角色输入、预算、历史折叠、来源保护与超限处理 |
-| [Connector](docs/connectors.md) | 渠道协议、Mock 与未来微信接入 |
+| [Connector](docs/connectors.md) | 13 个渠道的账号配置、回调、权限与投递核对 |
 | [配置](docs/configuration.md) | 白名单、身份、预算和秘密 |
 | [API](docs/api.md) | 认证、事件、查询和控制示例 |
 | [开发](docs/development.md) | 环境、TDD、扩展方式与验收 |
@@ -155,4 +173,4 @@ uv run --locked baepilot demo
 
 ## 当前限制
 
-单进程、PostgreSQL、文本一对一、响应式对话；不实现群聊、多媒体、主动发送、跨平台自动合并联系人、真实微信或分布式部署。PostgreSQL 不等于已启用静态加密；远程数据库需另行配置 TLS 和最小权限。外部消息不承诺 exactly-once，发送成功也不等于对方已读。
+单进程、PostgreSQL、文本一对一、响应式对话；不实现群聊、多媒体、主动发送、跨平台自动合并联系人、个人账号收件箱托管或分布式部署。PostgreSQL 不等于已启用静态加密；远程数据库需另行配置 TLS 和最小权限。外部消息不承诺 exactly-once，发送成功也不等于对方已读。

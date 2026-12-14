@@ -1,12 +1,14 @@
 import httpx
 import pytest
 
+from bae_pilot.app import create_app
+from bae_pilot.config import Settings
+from bae_pilot.domain import AppError
+from tests.helpers import CASUAL, SUBJECTS, manual, message_body
+
 
 @pytest.fixture
 async def client(db_config):
-    from bae_pilot.app import create_app
-    from bae_pilot.config import Settings
-
     app = create_app(
         Settings(
             **db_config,
@@ -21,17 +23,6 @@ async def client(db_config):
             transport=httpx.ASGITransport(app=app), base_url="http://test"
         ) as http:
             yield http, app.state.runtime
-
-
-def body(**updates):
-    return {
-        "account_id": "demo-account",
-        "conversation_id": "demo-chat",
-        "event_id": "api-one",
-        "sender_id": "peer",
-        "text": "你好",
-        **updates,
-    }
 
 
 HEADERS = {"Authorization": "Bearer test-management-token"}
@@ -61,7 +52,7 @@ async def test_health_is_public_but_data_and_controls_require_auth(client):
 
 async def test_api_event_to_automatic_reply_and_control_conflicts(client):
     http, runtime = client
-    accepted = await http.post("/api/v1/mock/events", json=body(), headers=HEADERS)
+    accepted = await http.post("/api/v1/mock/events", json=message_body(), headers=HEADERS)
     assert accepted.status_code == 202
     assert accepted.headers["location"].startswith("/api/v1/events/")
     await runtime.drain()
@@ -83,37 +74,37 @@ async def test_api_event_to_automatic_reply_and_control_conflicts(client):
 async def test_mock_ingress_cannot_impersonate_wechat_or_unknown_account(client):
     http, _ = client
     impersonated = await http.post(
-        "/api/v1/mock/events", json=body(channel="wechat"), headers=HEADERS
+        "/api/v1/mock/events", json=message_body(channel="wechat"), headers=HEADERS
     )
     assert impersonated.status_code == 422
     unknown = await http.post(
-        "/api/v1/mock/events", json=body(account_id="unknown"), headers=HEADERS
+        "/api/v1/mock/events", json=message_body(account_id="unknown"), headers=HEADERS
     )
     assert unknown.status_code == 403
     connectors = (await http.get("/api/v1/connectors", headers=HEADERS)).json()["data"]
     wechat = next(item for item in connectors if item["channel"] == "wechat")
     assert wechat["available"] is False
-    assert wechat["reason"] == "connector_not_implemented"
+    assert wechat["reason"] == "not_configured"
 
 
 async def test_invalid_payload_and_duplicate_conflict_have_correct_statuses(client):
     http, _ = client
     assert (
-        await http.post("/api/v1/mock/events", json=body(text=""), headers=HEADERS)
+        await http.post("/api/v1/mock/events", json=message_body(text=""), headers=HEADERS)
     ).status_code == 422
-    assert (await http.post("/api/v1/mock/events", json=body(), headers=HEADERS)).status_code == 202
-    duplicate = await http.post("/api/v1/mock/events", json=body(), headers=HEADERS)
+    assert (
+        await http.post("/api/v1/mock/events", json=message_body(), headers=HEADERS)
+    ).status_code == 202
+    duplicate = await http.post("/api/v1/mock/events", json=message_body(), headers=HEADERS)
     assert duplicate.status_code == 200 and duplicate.json()["data"]["duplicate"]
-    conflict = await http.post("/api/v1/mock/events", json=body(text="不同"), headers=HEADERS)
+    conflict = await http.post(
+        "/api/v1/mock/events", json=message_body(text="不同"), headers=HEADERS
+    )
     assert conflict.status_code == 409
     assert (await http.get(PATH + "/messages?limit=10001", headers=HEADERS)).status_code == 422
 
 
 async def test_http_server_requires_explicit_management_secret():
-    from bae_pilot.app import create_app
-    from bae_pilot.config import Settings
-    from bae_pilot.domain import AppError
-
     with pytest.raises(AppError, match="api_token_required"):
         create_app(Settings())
 
@@ -147,7 +138,9 @@ async def test_oversized_stream_is_rejected_with_security_headers(client):
 async def test_message_pagination_has_no_gaps_or_repeats(client):
     http, _ = client
     for index in range(5):
-        await http.post("/api/v1/mock/events", json=body(event_id=f"page-{index}"), headers=HEADERS)
+        await http.post(
+            "/api/v1/mock/events", json=message_body(event_id=f"page-{index}"), headers=HEADERS
+        )
     recent = (await http.get(PATH + "/messages?limit=2", headers=HEADERS)).json()
     assert [m["event_id"] for m in recent["data"]] == ["page-3", "page-4"]
     older = (
@@ -168,7 +161,7 @@ async def test_message_pagination_has_no_gaps_or_repeats(client):
 async def test_validation_does_not_echo_private_input(client):
     http, _ = client
     result = await http.post(
-        "/api/v1/mock/events", json=body(private_secret="do-not-echo-this"), headers=HEADERS
+        "/api/v1/mock/events", json=message_body(private_secret="do-not-echo-this"), headers=HEADERS
     )
     assert result.status_code == 422
     assert "do-not-echo-this" not in result.text
@@ -212,7 +205,9 @@ async def test_relationship_memory_requires_token_and_paginates_current_and_hist
     assert (await http.get(path)).status_code == 401
     for n, text in enumerate(["我喜欢喝拿铁", "我现在喜欢喝热茶"]):
         await http.post(
-            "/api/v1/mock/events", json=body(text=text, event_id=f"pref-{n}"), headers=HEADERS
+            "/api/v1/mock/events",
+            json=message_body(text=text, event_id=f"pref-{n}"),
+            headers=HEADERS,
         )
         await runtime.drain()
     current = (await http.get(path, headers=HEADERS)).json()
@@ -236,7 +231,7 @@ async def test_manual_memory_uses_existing_evidence_and_is_safe_against_stale_ed
     http, runtime = client
     path = PATH + "/relationship-memories"
     received = await http.post(
-        "/api/v1/mock/events", json=body(text="我们第一次旅行去了杭州"), headers=HEADERS
+        "/api/v1/mock/events", json=message_body(text="我们第一次旅行去了杭州"), headers=HEADERS
     )
     source = received.json()["data"]["record_id"]
     entry = {
@@ -289,7 +284,9 @@ async def test_timeline_orders_dates_handles_ties_and_isolates_cursors(client):
     for i, text in enumerate(["我喜欢喝拿铁", "我现在喜欢喝茶", "我们是2024年5月20日认识的"]):
         response = await http.post(
             "/api/v1/mock/events",
-            json=body(text=text, event_id=f"date-{i}", occurred_at="2026-02-05T14:10:00+08:00"),
+            json=message_body(
+                text=text, event_id=f"date-{i}", occurred_at="2026-02-05T14:10:00+08:00"
+            ),
             headers=HEADERS,
         )
         assert response.status_code == 202
@@ -320,7 +317,7 @@ async def test_profile_requires_auth_and_tracks_operator_corrections_and_retract
     empty = {"preferences": [], "observations": []}
     assert (await http.get(path, headers=HEADERS)).json()["data"] == empty
     text = "我难过时，希望你先听我说"
-    await http.post("/api/v1/mock/events", json=body(text=text), headers=HEADERS)
+    await http.post("/api/v1/mock/events", json=message_body(text=text), headers=HEADERS)
     await runtime.drain()
     first = (await http.get(path, headers=HEADERS)).json()["data"]["preferences"][0]
     assert first["quote"] == text and first["dimension"] == "comfort" and first["subject"] == "peer"
@@ -354,8 +351,6 @@ async def test_profile_requires_auth_and_tracks_operator_corrections_and_retract
 
 
 async def test_writing_style_is_authenticated_scoped_and_contains_no_free_text(client):
-    from tests.test_writing_style import CASUAL, SUBJECTS, manual
-
     http, r = client
     route = PATH + "/writing-style"
     assert (await http.get(route)).status_code == 401

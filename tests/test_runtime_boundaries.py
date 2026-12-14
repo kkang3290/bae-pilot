@@ -2,11 +2,29 @@ import asyncio
 
 import pytest
 
-from bae_pilot.config import ConversationRule, Settings
+from bae_pilot.agents.schemas import MemoryItem, MemoryUpdate, UnderstandingResult
+from bae_pilot.config import Account, ConversationRule, Settings
 from bae_pilot.connectors.mock import MockConnector
 from bae_pilot.models.fake import FakeProvider
 from bae_pilot.services.runtime import Runtime
-from tests.helpers import RecordingProvider, message, running
+from tests.helpers import Clock, RecordingProvider, message, running, start_sends
+
+
+async def test_memory_runs_even_when_a_full_page_of_foreground_jobs_is_due(db_config):
+    rules = [ConversationRule(conversation_id=f"chat-{i}") for i in range(100)]
+    async with running(db_config, conversations=[ConversationRule(), *rules], max_parallel=1) as r:
+        source = await r.ingest(message("我喜欢喝茶"))
+        await start_sends(r)
+        await asyncio.gather(*r.scheduler.tasks)  # Delivery queued memory for the next tick.
+
+        for rule in rules:
+            await r.ingest(message(conversation_id=rule.conversation_id))
+        started = await r.tick()
+        await asyncio.gather(*r.scheduler.tasks)
+
+        assert started == 2
+        assert (await r.store.memories(message().key))[0]["source_event_ids"] == [source.record_id]
+        assert len(await r.store.outbox(message(conversation_id="chat-0").key)) == 1
 
 
 async def test_slow_background_memory_does_not_block_foreground_with_one_slot(db_config):
@@ -88,8 +106,6 @@ async def test_oversized_pending_input_fails_once_without_confirming_or_calling_
 
 
 async def test_oversized_role_output_does_not_restart_graph(db_config):
-    from bae_pilot.agents.schemas import UnderstandingResult
-
     provider = RecordingProvider(understanding=[UnderstandingResult(unknowns=["未知" * 1500])])
     async with running(db_config, provider=provider, max_context_chars=1200) as r:
         await r.ingest(message("需要谈谈"))
@@ -101,8 +117,6 @@ async def test_oversized_role_output_does_not_restart_graph(db_config):
 
 
 async def test_memory_overflow_keeps_prior_snapshot_and_successful_delivery(db_config):
-    from bae_pilot.agents.schemas import MemoryItem
-
     async with running(db_config, max_context_chars=1000) as r:
         old = await r.ingest(message("历史" * 1500))
         await r.store.save_memories(
@@ -139,14 +153,14 @@ async def test_temporary_provider_failure_still_retries_with_backoff(db_config):
                 raise TimeoutError("synthetic transient failure")
             return await super().complete(role, context, schema)
 
-    now = [1000.0]
-    async with running(db_config, provider=Flaky(), clock=lambda: now[0]) as r:
+    clock = Clock()
+    async with running(db_config, provider=Flaky(), clock=clock) as r:
         await r.ingest(message())
         await r.drain()
         assert (await r.store.conversation(message().key))["mode"] == "auto"
         assert await r.store.outbox(message().key) == []
-        assert (await r.store.due_jobs(now[0])) == []
-        now[0] += 2
+        assert await r.tick() == 0
+        clock.advance(2)
         await r.drain()
         assert [row["status"] for row in await r.store.outbox(message().key)] == ["sent"]
         assert await r.store._all("SELECT status,attempts FROM jobs WHERE kind='process'") == [
@@ -155,8 +169,6 @@ async def test_temporary_provider_failure_still_retries_with_backoff(db_config):
 
 
 async def test_old_revision_overflow_cannot_handoff_newer_messages(db_config):
-    from bae_pilot.agents.schemas import UnderstandingResult
-
     entered, release = asyncio.Event(), asyncio.Event()
 
     class SlowUnderstanding(FakeProvider):
@@ -206,8 +218,6 @@ async def test_concurrent_duplicate_events_only_create_one_delivery(runtime):
 
 @pytest.mark.parametrize("control", ["conversation", "human", "account", "global"])
 async def test_control_interrupts_only_affected_generations(db_config, control):
-    from bae_pilot.config import Account
-
     release = asyncio.Event()
     blocked = {name: asyncio.Event() for name in ("甲", "乙")}
     cancelled = {name: asyncio.Event() for name in blocked}
@@ -271,8 +281,6 @@ async def test_unsupported_media_is_not_treated_as_understood_text(runtime):
 
 
 async def test_failed_memory_extraction_cannot_reference_another_conversation(db_config):
-    from bae_pilot.agents.schemas import MemoryItem, MemoryUpdate
-
     class WrongEvidence(FakeProvider):
         async def complete(self, role, context, schema):
             if role == "memory":
@@ -291,8 +299,6 @@ async def test_failed_memory_extraction_cannot_reference_another_conversation(db
 
 
 async def test_account_pause_reports_only_its_own_inflight_sends(db_config):
-    from bae_pilot.config import Account
-
     entered, release = asyncio.Event(), asyncio.Event()
     r = Runtime(
         Settings(
@@ -319,7 +325,7 @@ async def test_account_pause_reports_only_its_own_inflight_sends(db_config):
     try:
         await r.ingest(message())
         await r.ingest(message(account_id="second-account"))
-        await r.tick()
+        await start_sends(r)
         await asyncio.wait_for(entered.wait(), 2)
         paused = await r.change_global("paused", 0, channel="mock", account_id="demo-account")
         assert paused["in_flight"] == 1
