@@ -172,14 +172,64 @@ async def test_short_upgrade_does_not_leak_old_draft_to_specialists_or_new_talk(
     assert "old-private-draft" not in json.dumps(provider.calls[1:], ensure_ascii=False)
 
 
+@pytest.mark.parametrize(
+    ("texts", "calls"),
+    [
+        (["你好！"], 1),
+        (["嗨", "在吗？"], 1),
+        (["在吗？我有点难受"], 4),
+        (["在吗？？？"], 4),
+        (["你好", "我以为你忘了", "谢谢"], 4),
+    ],
+)
+async def test_route_considers_only_current_texts_without_changing_them(texts, calls):
+    provider = RecordingProvider()
+    current = [raw(i, text) for i, text in enumerate(texts, start=5)]
+    ids = [m["record_id"] for m in current]
+    result = await ConversationGraph(provider, Settings()).run(
+        inputs(
+            [raw(1, "上次你没回我"), *current, raw(10, "上轮回执", direction="outbound")],
+            queued_event_ids=ids,
+            outbound_anchor_id=10,
+        )
+    )
+    assert result.status == "reply" and result.model_calls == calls
+    for _, request in provider.calls:
+        assert request["current_turn_ids"] == ids
+        assert request["messages"][1:-1] == current
+
+
+async def test_direct_graph_without_queue_metadata_conservatively_routes_all_inbound():
+    provider = RecordingProvider()
+    result = await ConversationGraph(provider, Settings()).run(
+        inputs([raw(1, "我很失望"), raw(3, "在听", direction="outbound"), raw(4, "在吗")])
+    )
+    assert result.model_calls == 4
+    assert provider.calls[0][1]["current_turn_ids"] == [1, 4]
+
+
+@pytest.mark.parametrize("queued", [[], [2, 2], [1], [2, 99]])
+async def test_invalid_turn_cannot_send_historical_or_outbound_messages_to_provider(queued):
+    provider = RecordingProvider()
+    with pytest.raises(AppError, match="invalid_context_sources"):
+        await ConversationGraph(provider, Settings()).run(
+            inputs([raw(1, "历史", direction="outbound"), raw(2, "你好")], queued_event_ids=queued)
+        )
+    assert not provider.calls
+
+
 async def test_rewrite_uses_feedback_but_review_never_gets_its_previous_verdict():
     provider = RecordingProvider(
         review=[ReviewResult(verdict="revise", reason="请先澄清"), ReviewResult(verdict="pass")]
     )
-    result = await ConversationGraph(provider, Settings()).run(
-        inputs([raw(1, "我们需要谈谈")], queued_event_ids=[1])
+    result = await ConversationGraph(provider, Settings(max_context_chars=2200)).run(
+        inputs([raw(1, "旧" * 3000), raw(2, "我们需要谈谈")], queued_event_ids=[2])
     )
     assert result.status == "reply" and result.model_calls == 6
+    for _, request in provider.calls:
+        assert request["current_turn_ids"] == [2]
+        assert request["messages"] == [raw(2, "我们需要谈谈")]
+        assert len(json.dumps(request, ensure_ascii=False)) <= 2200
     rewrite_request = provider.calls[4][1]
     assert rewrite_request["review"]["reason"] == "请先澄清"
     assert "talk" in rewrite_request

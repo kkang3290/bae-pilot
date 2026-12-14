@@ -4,7 +4,7 @@ import json
 
 from pydantic import ValidationError
 
-from bae_pilot.agents.prompts import PROMPTS
+from bae_pilot.agents.prompts import system_prompt
 from bae_pilot.domain import AppError
 
 
@@ -35,7 +35,7 @@ class AnthropicProvider:
                     "effort": "medium",
                     "format": {"type": "json_schema", "schema": sdk.transform_schema(schema)},
                 },
-                system=PROMPTS[role],
+                system=system_prompt(role, context),
                 messages=[
                     {
                         "role": "user",

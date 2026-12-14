@@ -23,6 +23,9 @@ class ConversationRule(ConversationKey):
     conversation_id: Identifier = "demo-chat"
     mode: Mode = "auto"
     style: str = Field(default="自然、简短、认真倾听；不虚构经历或承诺。", max_length=2000)
+    style_learning: bool = True
+    style_learning_after: int = Field(default=0, ge=0, le=2**63 - 1)
+    style_history_file: Path | None = None
 
 
 class Settings(Contract):
@@ -47,6 +50,8 @@ class Settings(Contract):
     max_reply_chars: int = Field(default=1200, ge=1, le=1200)
     context_message_limit: int = Field(default=40, ge=1, le=200)
     max_context_chars: int = Field(default=32000, ge=1000, le=200000)
+    semantic_retrieval: Literal["auto", "off", "required"] = "auto"
+    semantic_model_dir: Path = Path(".runtime/bge-small-zh-v1.5")
     accounts: tuple[Account, ...] = (Account(),)
     conversations: tuple[ConversationRule, ...] = (ConversationRule(),)
 

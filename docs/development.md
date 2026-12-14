@@ -25,7 +25,7 @@ uv 自动创建/同步 `.venv`，无需激活或手工 editable 安装；缺少�
 
 ### 依赖策略
 
-- `pyproject.toml` 声明运行依赖、可选 `anthropic` extra 和 `dev` dependency group。uv 默认安装 dev；完整测试还需 `--all-extras`，安装 SDK 不会启用真实调用。
+- `pyproject.toml` 声明运行依赖、可选的 `anthropic` 和 `semantic` extras 以及 `dev` dependency group。uv 默认安装 dev。完整测试还需 `--all-extras` 和本地模型文件，安装 SDK 不会启用外部对话模型。
 - `uv.lock` 是唯一依赖锁文件，记录依赖图、精确版本、平台条件、来源和分发哈希；与 `pyproject.toml` 一起提交，不维护第二份安装锁文件。项目本身使用相对 editable 来源，不写入本机绝对路径。
 - `uv sync --locked` 检查锁文件是否与声明一致，过期时失败；不要用 `--frozen` 掩盖声明与锁的不一致。`uv run --locked` 同样拒绝隐式改锁。`uv sync` 默认移除环境中未声明的包，不用其他安装器向 `.venv` 混装依赖。
 - `tool.uv.no-build=true` 禁止第三方依赖的隐式源码构建；支持的预构建 wheel 不可用时失败。uv 仍允许已审阅的第一方项目/editable 构建，也可能复用此前源码构建的缓存 wheel，因此这不是任意现有缓存的来源证明。复验来源时使用全新的缓存和虚拟环境。
@@ -85,12 +85,17 @@ src/bae_pilot/
   storage/                   # SQL schema、短事务仓储
 ```
 
-当前没有 Alembic 和版本升级迁移链。PostgreSQL schema_version=1；首次空 schema 原子初始化，未知版本或无版本信息的非空 schema 拒绝打开。修改布局时需设计升级迁移和兼容性，不要只改版本号绕过检查。
+PostgreSQL schema_version=3。schema.sql 保留 v1 基线，空库在同一事务中依次执行基线、002_relationship_memory.sql 和 003_relationship_timeline.sql。已有 v1、v2 库需显式 init-db，未知版本或无版本信息的非空 schema 拒绝打开。新增迁移时测试旧数据保留、失败回滚、重复运行及 wheel 内 SQL 文件。
 
 ## 测试层次
 
 - 领域/配置：输入约束、完整会话键和授权规则。
 - 上下文：纯函数字符/转义/阈值测试；在模型边界用 `tests/helpers.py` 的 RecordingProvider 捕获实际图请求，检查角色依赖、当前消息/回复锚点/完整记忆/事实原文保护和证据可见性。不能只以 Fake 的固定回答证明输入正确。
+- 长期记忆覆盖增量读取、跨重启检索、批次进度、逐字引文、撤回与更正、两人偏好隔离、约定状态及管理端版本冲突。
+- 时间线覆盖发生日期和陈述时间的区别、同批多阶段变化、感受归属、早期偏好检索、历史条数与字符预算、共同经历回顾和同一天的分页边界。
+- 动态画像覆盖服务重启、临时要求和持续改变、否定词、敏感话题、双方归属、滚动统计、上下文预算、短路径及管理更正与撤回。
+- 个性化语言风格覆盖本人身份、会话与来源过滤、自动回复不参与学习、近期变化、场景隔离、学习起点、重启、角色输入和预算。可运行 `uv run --locked python examples/style_preview.py` 查看离线示例。
+- 混合检索覆盖重述、相似经历干扰、约定取消、分页、超时和模型不可用时的回退。先在仓库根目录执行 `uv run --locked --extra semantic baepilot setup-semantic`，再用 `uv run --locked --all-extras pytest` 跑真实本地编码器用例。未安装模型或依赖时这些集成用例会跳过，测试不会自行下载文件。
 - 运行时集成：实际编译图、独立 PostgreSQL 测试 schema、真实持久队列和 Mock 回执。
 - 可靠性：去重、旧结果失效、回声、人工接管、unknown、崩溃恢复、发送间隔、记忆证据和独立调度。
 - API：实际 ASGI 应用、鉴权、错误脱敏、流式请求体上限、分页及控制冲突。

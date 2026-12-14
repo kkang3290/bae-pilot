@@ -290,7 +290,7 @@ async def test_snapshot_decodes_queued_payloads_once_or_not_at_all_on_overflow(r
     assert (await runtime.store.conversation(message().key))["last_processed"] == 0
 
 
-@pytest.mark.parametrize("damage", ["missing", "duplicate", "foreign", "overflow"])
+@pytest.mark.parametrize("damage", ["missing", "undercounted", "duplicate", "foreign", "overflow"])
 async def test_incomplete_snapshot_cannot_confirm_messages_or_create_outbox(runtime, damage):
     from bae_pilot.agents.schemas import GraphResult
 
@@ -301,8 +301,11 @@ async def test_incomplete_snapshot_cannot_confirm_messages_or_create_outbox(runt
         message().key, runtime.clock(), 40, runtime.settings.max_context_chars
     )
     snapshot["queued_event_ids"] = [first.record_id, second.record_id]
-    if damage == "missing":
+    if damage in ("missing", "undercounted"):
         snapshot["queued_event_ids"] = [second.record_id]
+        if damage == "undercounted":
+            # A consistent-looking subset must still fail against the actual queue.
+            snapshot["queued_count"] = 1
         snapshot["messages"] = [
             m for m in snapshot["messages"] if m["record_id"] == second.record_id
         ]

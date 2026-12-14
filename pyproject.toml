@@ -17,6 +17,11 @@ dependencies = [
 
 [project.optional-dependencies]
 anthropic = ["anthropic>=2.13,<3"]
+semantic = [
+    "numpy>=2.2,<3",
+    "onnxruntime>=1.23,<2",
+    "tokenizers>=0.22,<1",
+]
 
 [dependency-groups]
 dev = ["pytest>=9.2,<10", "pytest-asyncio>=1,<2", "httpx>=0.28,<1", "ruff>=0.11,<1"]

@@ -9,6 +9,44 @@ from bae_pilot.services.runtime import Runtime
 from tests.helpers import RecordingProvider, message, running
 
 
+async def test_trailing_greeting_cannot_bypass_review_of_earlier_queued_message(db_config):
+    from bae_pilot.agents.schemas import ReviewResult
+
+    provider = RecordingProvider(review=[ReviewResult(verdict="handoff", reason="需要本人决定")])
+    async with running(db_config, provider=provider, context_message_limit=1) as r:
+        first = await r.ingest(message("你能保证以后再也不这样吗？我很失望。"))
+        last = await r.ingest(message("在吗", event_id="two"))
+        await r.drain()
+        assert await r.store.outbox(message().key) == []
+        assert (await r.store.conversation(message().key))["mode"] == "handoff"
+        result = (await r.store.latest_run(message().key))["result"]
+        assert result["trace"] == ["understanding", "strategy", "talk", "review", "validate"]
+        assert result["reply"] == ""
+        for _, context in provider.calls:
+            assert context["current_turn_ids"] == [first.record_id, last.record_id]
+
+
+async def test_rewrite_can_respect_a_request_for_silence_without_disabling_next_turn(db_config):
+    from bae_pilot.agents.schemas import ReviewResult, TalkResult
+
+    provider = RecordingProvider(
+        talk=[TalkResult(reply="要聊聊吗？"), TalkResult(action="no_reply")],
+        review=[ReviewResult(verdict="revise", reason="对方明确表示不用回")],
+    )
+    async with running(db_config, provider=provider) as r:
+        request = message("我只是想说出来，这条不用回。")
+        accepted = await r.ingest(request)
+        await r.drain()
+        result = (await r.store.latest_run(request.key))["result"]
+        assert result["status"] == "no_reply" and result["reply"] == ""
+        assert await r.store.outbox(request.key) == []
+        assert (await r.store.event(accepted.record_id))["status"] == "handled"
+        assert (await r.store.conversation(request.key))["mode"] == "auto"
+        await r.ingest(message("在吗", event_id="next"))
+        await r.drain()
+        assert [row["status"] for row in await r.store.outbox(request.key)] == ["sent"]
+
+
 async def test_short_path_can_escalate_without_sending_its_initial_draft(db_config):
     from bae_pilot.agents.schemas import TalkResult
 
@@ -36,12 +74,17 @@ async def test_short_path_can_escalate_without_sending_its_initial_draft(db_conf
 
 
 async def test_exhausted_model_budget_hands_off_without_outbox(db_config):
-    async with running(db_config, model_max_calls=1, max_job_attempts=1) as r:
+    provider = RecordingProvider()
+    async with running(db_config, provider=provider, model_max_calls=3) as r:
         incoming = message("复杂的沟通")
         await r.ingest(incoming)
         await r.drain()
         assert (await r.store.latest_run(incoming.key))["error"] == "model_budget_exhausted"
         assert (await r.store.conversation(incoming.key))["mode"] == "handoff"
+        assert [role for role, _ in provider.calls] == ["understanding", "strategy", "talk"]
+        assert await r.store._all("SELECT status, attempts FROM jobs") == [
+            {"status": "failed", "attempts": 1}
+        ]
         assert await r.store.outbox(incoming.key) == []
 
 

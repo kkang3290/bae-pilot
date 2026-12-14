@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse
 from pydantic import Field
 from starlette.exceptions import HTTPException
 
+from bae_pilot.agents.schemas import RelationshipChange
 from bae_pilot.domain import AppError, Contract, ConversationKey, Identifier, IncomingEvent, Mode
 from bae_pilot.services.runtime import Runtime
 
@@ -40,6 +41,11 @@ def page_response(rows, limit, cursor_field):
     }
 
 
+ConversationPath = Annotated[ConversationKey, Depends()]
+PageSize = Annotated[int, Query(ge=1, le=100)]
+MemoryCursor = Annotated[int | None, Query(ge=1, le=2**63 - 1)]
+
+
 class ModeChange(Contract):
     mode: Mode
     expected_revision: int = Field(ge=0)
@@ -54,6 +60,11 @@ class ControlChange(Contract):
 
 class Reconciliation(Contract):
     confirmed_status: Literal["sent", "failed"] | None = None
+
+
+class RelationshipEdit(Contract):
+    expected_memory_id: int | None = Field(gt=0, le=2**63 - 1)
+    change: RelationshipChange
 
 
 class RequestBoundary:
@@ -203,7 +214,10 @@ def create_app(settings, *, start_worker=True):
 
     @api.get("/status")
     async def status(request: Request):
-        return {"data": await request.app.state.runtime.store.status()}
+        runtime = request.app.state.runtime
+        data = await runtime.store.status()
+        data["memory_retrieval"] = "hybrid" if runtime.semantic else "lexical"
+        return {"data": data}
 
     @api.post("/mock/events")
     async def accept(event: IncomingEvent, request: Request):
@@ -220,79 +234,103 @@ def create_app(settings, *, start_worker=True):
 
     base = "/channels/{channel}/accounts/{account_id}/conversations/{conversation_id}"
 
-    def key_of(channel, account_id, conversation_id):
-        return ConversationKey(
-            channel=channel, account_id=account_id, conversation_id=conversation_id
-        )
-
     @api.get(base)
-    async def conversation(
-        channel: Identifier, account_id: Identifier, conversation_id: Identifier, request: Request
-    ):
-        key = key_of(channel, account_id, conversation_id)
+    async def conversation(key: ConversationPath, request: Request):
         return {"data": await request.app.state.runtime.store.conversation(key)}
 
     @api.patch(base)
     async def change_mode(
-        channel: Identifier,
-        account_id: Identifier,
-        conversation_id: Identifier,
+        key: ConversationPath,
         body: ModeChange,
         request: Request,
     ):
         return {
             "data": await request.app.state.runtime.change_mode(
-                key_of(channel, account_id, conversation_id), body.mode, body.expected_revision
+                key, body.mode, body.expected_revision
             )
         }
 
     @api.get(base + "/messages")
     async def messages(
-        channel: Identifier,
-        account_id: Identifier,
-        conversation_id: Identifier,
+        key: ConversationPath,
         request: Request,
-        limit: Annotated[int, Query(ge=1, le=100)] = 50,
+        limit: PageSize = 50,
         before: Annotated[int | None, Query(ge=1)] = None,
     ):
-        rows = await request.app.state.runtime.store.messages(
-            key_of(channel, account_id, conversation_id), limit + 1, before
-        )
+        rows = await request.app.state.runtime.store.messages(key, limit + 1, before)
         return page_response(rows, limit, "record_id")
 
     @api.get(base + "/outbox")
     async def outbox(
-        channel: Identifier,
-        account_id: Identifier,
-        conversation_id: Identifier,
+        key: ConversationPath,
         request: Request,
-        limit: Annotated[int, Query(ge=1, le=100)] = 50,
+        limit: PageSize = 50,
         before: Annotated[int | None, Query(ge=1)] = None,
     ):
-        rows = await request.app.state.runtime.store.outbox(
-            key_of(channel, account_id, conversation_id), limit + 1, before
-        )
+        rows = await request.app.state.runtime.store.outbox(key, limit + 1, before)
         return page_response(rows, limit, "cursor")
 
     @api.get(base + "/memories")
-    async def memories(
-        channel: Identifier, account_id: Identifier, conversation_id: Identifier, request: Request
-    ):
-        return {
-            "data": await request.app.state.runtime.store.memories(
-                key_of(channel, account_id, conversation_id)
-            )
-        }
+    async def memories(key: ConversationPath, request: Request):
+        return {"data": await request.app.state.runtime.store.memories(key)}
 
     @api.get(base + "/runs")
-    async def runs(
-        channel: Identifier, account_id: Identifier, conversation_id: Identifier, request: Request
+    async def runs(key: ConversationPath, request: Request):
+        return {"data": await request.app.state.runtime.store.latest_run(key)}
+
+    @api.get(base + "/relationship-memories")
+    async def relationship_memories(
+        key: ConversationPath,
+        request: Request,
+        history: bool = False,
+        limit: PageSize = 50,
+        before: MemoryCursor = None,
     ):
-        return {
-            "data": await request.app.state.runtime.store.latest_run(
-                key_of(channel, account_id, conversation_id)
-            )
-        }
+        rows = await request.app.state.runtime.store.relationship_memories(
+            key,
+            history=history,
+            limit=limit + 1,
+            before=before,
+        )
+        return page_response(rows, limit, "memory_id")
+
+    @api.get(base + "/writing-style")
+    async def writing_style(key: ConversationPath, request: Request):
+        return {"data": await request.app.state.runtime.writing_style(key)}
+
+    @api.get(base + "/relationship-profile")
+    async def relationship_profile(key: ConversationPath, request: Request):
+        return {"data": await request.app.state.runtime.store.relationship_profile(key)}
+
+    @api.get(base + "/relationship-timeline")
+    async def relationship_timeline(
+        key: ConversationPath,
+        request: Request,
+        topic: Annotated[str | None, Query(min_length=1, max_length=80)] = None,
+        limit: PageSize = 50,
+        before: MemoryCursor = None,
+    ):
+        rows = await request.app.state.runtime.store.relationship_timeline(
+            key,
+            topic=topic,
+            limit=limit + 1,
+            before=before,
+        )
+        return page_response(rows, limit, "memory_id")
+
+    @api.post(base + "/relationship-memories")
+    async def edit_relationship_memory(
+        key: ConversationPath,
+        body: RelationshipEdit,
+        request: Request,
+    ):
+        runtime = request.app.state.runtime
+        if runtime.settings.rule_for(key) is None:
+            raise AppError("conversation_not_authorized", 403)
+        memory_id = await runtime.store.edit_relationship_memory(
+            key, body.change, body.expected_memory_id, runtime.clock()
+        )
+        return {"data": {"memory_id": memory_id}}
 
     @api.patch("/runtime-controls")
     async def controls(body: ControlChange, request: Request):

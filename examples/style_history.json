@@ -1,0 +1,33 @@
+{
+  "channel": "mock",
+  "account_id": "demo-account",
+  "conversation_id": "demo-chat",
+  "self_id": "self",
+  "messages": [
+    {"occurred_at":"2026-01-10T10:11:00+08:00", "speaker":"peer", "text":"哈哈，面包烤糊了"},
+    {"occurred_at":"2026-01-10T10:12:00+08:00", "speaker":"self", "text":"这不叫烤糊，这叫小麦深度烘焙"},
+    {"occurred_at":"2026-01-11T15:12:00+08:00", "speaker":"peer", "text":"哈哈今天又在摸鱼"},
+    {"occurred_at":"2026-01-11T15:12:10+08:00", "speaker":"self", "text":"这哪是摸鱼，明明是水产调研"},
+    {"occurred_at":"2026-01-12T08:00:00+08:00", "speaker":"peer", "text":"哈哈哈我又坐过站了"},
+    {"occurred_at":"2026-01-12T08:01:20+08:00", "speaker":"self", "text":"这不叫坐过站，这叫城市微旅行"},
+    {"occurred_at":"2026-01-13T12:30:00+08:00", "speaker":"peer", "text":"哈哈，午饭吃成下午茶"},
+    {"occurred_at":"2026-01-13T12:33:00+08:00", "speaker":"self", "text":"这不是吃晚了，这是提前享受下午茶"},
+    {"occurred_at":"2026-01-14T18:00:00+08:00", "speaker":"peer", "text":"相机和手机怎么选呀"},
+    {"occurred_at":"2026-01-14T18:01:00+08:00", "speaker":"self", "text":"你更在意画质还是方便带？"},
+    {"occurred_at":"2026-01-15T10:30:00+08:00", "speaker":"peer", "text":"这两套房子选哪个"},
+    {"occurred_at":"2026-01-15T10:31:00+08:00", "speaker":"self", "text":"你最看重什么呀，安静还是采光？"},
+    {"occurred_at":"2026-01-16T21:30:00+08:00", "speaker":"peer", "text":"去海边还是爬山呀？"},
+    {"occurred_at":"2026-01-16T21:31:00+08:00", "speaker":"self", "text":"你这次更想放空一下还是动一动？"},
+    {"occurred_at":"2026-01-17T08:02:00+08:00", "speaker":"peer", "text":"这两个班怎么选？"},
+    {"occurred_at":"2026-01-17T08:03:00+08:00", "speaker":"self", "text":"你更看重上课时间还是老师？"},
+    {"occurred_at":"2026-01-18T18:11:00+08:00", "speaker":"peer", "text":"有点委屈"},
+    {"occurred_at":"2026-01-18T18:12:00+08:00", "speaker":"self", "text":"抱抱你"},
+    {"occurred_at":"2026-01-18T18:12:10+08:00", "speaker":"self", "text":"你慢慢讲，我听着"},
+    {"occurred_at":"2026-01-19T08:04:00+08:00", "speaker":"peer", "text":"最近压力好大"},
+    {"occurred_at":"2026-01-19T08:05:00+08:00", "speaker":"self", "text":"辛苦了，你慢慢讲，我听着"},
+    {"occurred_at":"2026-01-20T19:44:00+08:00", "speaker":"peer", "text":"今天上班好累"},
+    {"occurred_at":"2026-01-20T19:45:00+08:00", "speaker":"self", "text":"抱抱，你慢慢讲"},
+    {"occurred_at":"2026-01-21T15:00:00+08:00", "speaker":"peer", "text":"我有点难过"},
+    {"occurred_at":"2026-01-21T15:01:00+08:00", "speaker":"self", "text":"心疼你，你慢慢讲，我在听"}
+  ]
+}

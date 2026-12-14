@@ -1,5 +1,7 @@
 import asyncio
 
+import pytest
+
 from bae_pilot.config import ConversationRule, Settings
 from bae_pilot.connectors.mock import MockConnector
 from bae_pilot.models.fake import FakeProvider
@@ -159,7 +161,8 @@ async def test_old_revision_overflow_cannot_handoff_newer_messages(db_config):
 
     class SlowUnderstanding(FakeProvider):
         async def complete(self, role, context, schema):
-            if role == "understanding":
+            # The replacement turn includes the original request and needs understanding too.
+            if role == "understanding" and not entered.is_set():
                 entered.set()
                 await release.wait()
                 return UnderstandingResult(unknowns=["未知" * 1500])
@@ -170,12 +173,26 @@ async def test_old_revision_overflow_cannot_handoff_newer_messages(db_config):
             await r.ingest(message("需要谈谈"))
             await r.tick()
             await asyncio.wait_for(entered.wait(), 5)
-            await r.ingest(message(event_id="newer"))
+            # Model an invalidation that races past the in-process cancellation signal.
+            await r.store.ingest(
+                message(event_id="newer"),
+                initial_mode="auto",
+                authorized=True,
+                now=r.clock(),
+                debounce=0,
+                max_wait=0,
+                capacity=10,
+            )
             release.set()
             await r.drain()
             assert (await r.store.conversation(message().key))["mode"] == "auto"
             assert [row["status"] for row in await r.store.outbox(message().key)] == ["sent"]
-            assert (await r.store.latest_run(message().key))["status"] == "completed"
+            latest = await r.store.latest_run(message().key)
+            assert latest["status"] == "completed"
+            assert latest["result"]["model_calls"] == 4
+            assert await r.store._all("SELECT error FROM runs WHERE status='failed'") == [
+                {"error": "context_too_large"}
+            ]
         finally:
             release.set()
 
@@ -185,6 +202,64 @@ async def test_concurrent_duplicate_events_only_create_one_delivery(runtime):
     assert sum(not item.duplicate for item in results) == 1
     await runtime.drain()
     assert len(await runtime.store.outbox(message().key)) == 1
+
+
+@pytest.mark.parametrize("control", ["conversation", "human", "account", "global"])
+async def test_control_interrupts_only_affected_generations(db_config, control):
+    from bae_pilot.config import Account
+
+    release = asyncio.Event()
+    blocked = {name: asyncio.Event() for name in ("甲", "乙")}
+    cancelled = {name: asyncio.Event() for name in blocked}
+
+    class Waiting(FakeProvider):
+        async def complete(self, role, context, schema):
+            if role == "talk":
+                name = context["messages"][0]["text"]
+                blocked[name].set()
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    cancelled[name].set()
+                    raise
+            return await super().complete(role, context, schema)
+
+    async with running(
+        db_config,
+        provider=Waiting(),
+        accounts=[Account(), Account(account_id="other")],
+        conversations=[ConversationRule(), ConversationRule(account_id="other")],
+    ) as r:
+        a, b = message("甲"), message("乙", account_id="other")
+        await r.ingest(a)
+        await r.ingest(b)
+        await r.tick()
+        for ready in blocked.values():
+            await asyncio.wait_for(ready.wait(), 2)
+        assert (await r.ingest(b)).duplicate
+        if control == "human":
+            await r.ingest(
+                message(
+                    "我来", event_id="human", direction="outbound", origin="human", sender_id="self"
+                )
+            )
+        elif control == "conversation":
+            state = await r.store.conversation(a.key)
+            await r.change_mode(a.key, "paused", state["revision"])
+        elif control == "account":
+            await r.change_global("paused", 0, channel="mock", account_id="demo-account")
+        else:
+            await r.change_global("stopped", 0)
+        await asyncio.wait_for(cancelled["甲"].wait(), 2)
+        if control == "global":
+            await asyncio.wait_for(cancelled["乙"].wait(), 2)
+        release.set()
+        await r.drain()
+        assert (await r.store.latest_run(a.key))["status"] == "superseded"
+        assert await r.store.outbox(a.key) == []
+        assert [row["status"] for row in await r.store.outbox(b.key)] == (
+            [] if control == "global" else ["sent"]
+        )
 
 
 async def test_unsupported_media_is_not_treated_as_understood_text(runtime):

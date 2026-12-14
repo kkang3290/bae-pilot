@@ -136,13 +136,20 @@ async def test_new_message_during_generation_supersedes_old_reply(db_config):
     from bae_pilot.models.fake import FakeProvider
     from bae_pilot.services.runtime import Runtime
 
-    entered, release = asyncio.Event(), asyncio.Event()
+    entered, release, cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    requests = []
 
     class Blocking(FakeProvider):
         async def complete(self, role, context, schema):
-            if role == "talk" and not entered.is_set():
+            if role != "memory":
+                requests.append((role, context["current_turn_ids"]))
+            if role == "understanding" and not entered.is_set():
                 entered.set()
-                await release.wait()
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    raise
             return await super().complete(role, context, schema)
 
     r = Runtime(
@@ -151,14 +158,22 @@ async def test_new_message_during_generation_supersedes_old_reply(db_config):
     )
     await r.start(worker=False)
     try:
-        await r.ingest(event())
+        first = await r.ingest(event("我今天有点难过"))
         await r.tick()
         await asyncio.wait_for(entered.wait(), 2)
-        await r.ingest(event("还有一件事", event_id="e2"))
-        release.set()
+        second = await r.ingest(event("还有一件事", event_id="e2"))
+        await asyncio.wait_for(cancelled.wait(), 2)
         await r.drain()
         rows = await r.store.outbox(event().key)
         assert len(rows) == 1 and rows[0]["status"] == "sent"
+        both = [first.record_id, second.record_id]
+        assert requests == [
+            ("understanding", [first.record_id]),
+            ("understanding", both),
+            ("strategy", both),
+            ("talk", both),
+            ("review", both),
+        ]
         async with r.store.db.cursor() as cursor:
             await cursor.execute(
                 "SELECT status FROM runs WHERE scope=%s ORDER BY run_seq", (event().key.scope,)

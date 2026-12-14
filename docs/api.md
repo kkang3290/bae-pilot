@@ -44,19 +44,24 @@ OpenAPI：`GET /api/v1/openapi.json`，同样需要 token。没有公开 Swagger
 |---|---|---|
 | GET | `/healthz` | 进程健康与 Provider 名称；不表示渠道实机连通 |
 | GET | `/api/v1/connectors` | 能力与 available/reason |
-| GET | `/api/v1/status` | 会话、控制、任务与投递状态计数 |
+| GET | `/api/v1/status` | 会话、控制、任务与投递状态计数，以及启动时的 `data.memory_retrieval`（`hybrid` 或 `lexical`） |
 | POST | `/api/v1/mock/events` | 提交 Mock 绑定事件 |
 | GET | `/api/v1/events/{record_id}` | 已入库事件及其处理状态 |
 | GET | `C` | 会话 mode/revision、在途和未知投递状态 |
 | PATCH | `C` | 修改会话模式，必须提供 expected_revision |
 | GET | `C/messages` | 最近消息，游标向过去翻页 |
 | GET | `C/outbox` | 生成后的投递状态，游标向过去翻页 |
-| GET | `C/memories` | 当前记忆及 kind/证据/版本 |
+| GET | `C/memories` | 近期快照及 kind/证据/版本 |
+| GET | `C/relationship-memories` | 长期记录的当前版本，传 history=true 可含历次变更，按 memory_id 翻页 |
+| GET | `C/relationship-profile` | [动态关系画像](relationship-profile.md)，包含带来源的有效沟通偏好和双方近期表达统计 |
+| GET | `C/writing-style` | 白名单会话的[语言风格学习](writing-style.md)状态、样本数、最近来源编号、措辞统计和 `response_patterns` 分场景回应习惯 |
+| GET | `C/relationship-timeline` | [关系时间线](relationship-memory.md#关系时间线)，可按 topic 筛选，按日期展示变化，排除被纠正或撤回的记录 |
+| POST | `C/relationship-memories` | 根据同会话原话补记、更新、取消、完成或撤回，详见[长期记忆示例](relationship-memory.md#查看补记和更正) |
 | GET | `C/runs` | 首版仅返回最新运行或 null，不是全部历史列表 |
 | PATCH | `/api/v1/runtime-controls` | 全局或账号控制 |
 | POST | `/api/v1/outbox/{send_id}/reconciliations` | 核对 unknown；不重新发送 |
 
-分页参数 `limit=1..100`（默认 50）、`before`（正整数游标）。每页内部按记录顺序正序，首次取最新页。响应 `meta.has_more` 与 `meta.next_cursor`；把 next_cursor 作为下一次 before，直到 has_more=false。消息使用 record_id，Outbox 使用 cursor，不能互换。
+分页参数为 `limit=1..100`（默认 50）和 `before`（正整数游标）。首次取最新页，每页内部按正序排列。时间线按日期排序，其他列表按记录顺序排序。把响应中的 `meta.next_cursor` 作为下一次 before，直到 `meta.has_more=false`。消息使用 record_id，Outbox 使用 cursor，长期记忆和时间线使用各自查询返回的 memory_id。不同列表的游标不能互换。
 
 ## 提交与查询事件
 

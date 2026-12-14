@@ -5,6 +5,7 @@ import json
 import logging
 import uuid
 from contextlib import asynccontextmanager
+from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -13,10 +14,14 @@ from psycopg import sql
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from bae_pilot import response_patterns, style_history, writing_style
 from bae_pilot.domain import Acceptance, AppError, ConversationKey, IncomingEvent
 from bae_pilot.models.context import messages_lower_bound
+from bae_pilot.storage import relationships
 
 logger = logging.getLogger(__name__)
+
+MIGRATIONS = ("schema.sql", "002_relationship_memory.sql", "003_relationship_timeline.sql")
 
 
 def encode(value):
@@ -40,12 +45,23 @@ def record(row):
 
 
 class Store:
-    def __init__(self, connection):
+    def __init__(self, connection, settings):
         self.db = connection
         self._gate = asyncio.Lock()
+        self._style_sources = {
+            rule.scope: (settings.account_for(rule).self_id, rule.style_learning_after)
+            for rule in settings.conversations
+            if rule.style_learning
+        }
+        self._writing_styles = {}
+        self._style_history = {}
+
+    async def load_style_history(self, settings):
+        # Startup only, before the first request. Database maintenance skips exports.
+        self._style_history = await asyncio.to_thread(style_history.load, settings)
 
     @classmethod
-    async def open(cls, settings):
+    async def open(cls, settings, *, migrate=False):
         connection = None
         try:
             connection = await psycopg.AsyncConnection.connect(
@@ -55,7 +71,7 @@ class Store:
                 connect_timeout=5,
                 application_name="baepilot",
             )
-            store = cls(connection)
+            store = cls(connection, settings)
             # A dedicated connection owns this lock for the Store's entire lifetime.
             # No pooling/reconnect: a lost lock session must not silently resume sending.
             locked = await store._one(
@@ -82,17 +98,20 @@ class Store:
                     "SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname=%s",
                     (settings.database_schema,),
                 )
-                if not tables:
-                    schema = await asyncio.to_thread(
-                        Path(__file__).with_name("schema.sql").read_text
-                    )
-                    await store._execute(schema)
-                elif any(table["tablename"] == "schema_version" for table in tables):
-                    versions = await store._all("SELECT version FROM schema_version")
-                    if versions != [{"version": 1}]:
+                version = 0
+                if tables:
+                    if not any(table["tablename"] == "schema_version" for table in tables):
                         raise AppError("unsupported_database_version", 503)
-                else:
-                    raise AppError("unsupported_database_version", 503)
+                    versions = await store._all("SELECT version FROM schema_version")
+                    if len(versions) != 1 or versions[0]["version"] not in range(
+                        1, len(MIGRATIONS) + 1
+                    ):
+                        raise AppError("unsupported_database_version", 503)
+                    version = versions[0]["version"]
+                    if version < len(MIGRATIONS) and not migrate:
+                        raise AppError("database_upgrade_required", 503)
+                for script in MIGRATIONS[version:]:
+                    await store._run_sql_file(script)
             return store
         except BaseException as exc:
             if connection is not None:
@@ -103,6 +122,10 @@ class Store:
 
     async def close(self):
         await self.db.close()
+
+    async def _run_sql_file(self, name):
+        script = await asyncio.to_thread(Path(__file__).with_name(name).read_text)
+        await self._execute(script)
 
     @asynccontextmanager
     async def transaction(self):
@@ -248,6 +271,8 @@ class Store:
                 ),
             )
             record_id = inserted["record_id"]
+            if event.origin == "human":
+                self._writing_styles.pop(scope, None)
             if status == "queued":
                 await self._enqueue(
                     "process", scope, now, debounce=debounce, max_wait=max_wait, capacity=capacity
@@ -307,10 +332,9 @@ class Store:
 
     async def latest_run(self, key):
         async with self._gate:
-            row = await self._one(
+            return await self._one(
                 "SELECT * FROM runs WHERE scope=%s ORDER BY run_seq DESC LIMIT 1", (key.scope,)
             )
-            return row
 
     async def change_mode(self, key, mode, expected_revision, now):
         async with self.transaction():
@@ -417,7 +441,7 @@ class Store:
                 ),
             )
 
-    async def snapshot(self, key, now, limit, max_chars):
+    async def snapshot(self, key, now, limit, max_chars, *, defer_recall=False):
         async with self.transaction():
             row = await self._one("SELECT * FROM conversations WHERE scope=%s", (key.scope,))
             if (
@@ -486,6 +510,11 @@ class Store:
             candidates.update(queued_by_id)
             if anchor:
                 candidates[anchor["record_id"]] = anchor["payload"]
+            if not defer_recall:
+                query = "\n".join(m["text"] for m in reversed(queued_by_id.values()))
+                snapshot["relationship_memories"] = await relationships.recall(
+                    self, key.scope, query, {}
+                )
             return {
                 **snapshot,
                 "queued_event_ids": list(queued_by_id),
@@ -499,7 +528,7 @@ class Store:
                 "history_window": limit,
             }
 
-    async def finish_run(self, key, snapshot, result, now, ttl, min_interval):
+    async def finish_run(self, key, snapshot, result, now, ttl, min_interval, capacity=1000):
         async with self.transaction():
             row = await self._one("SELECT * FROM conversations WHERE scope=%s", (key.scope,))
             current = (
@@ -508,37 +537,37 @@ class Store:
                 and await self._open(key)
                 and not await self._unknown(key.scope)
             )
+            if result is None and current:
+                # An unexpected child cancellation cannot acknowledge queued input.
+                raise AppError("generation_cancelled", 503)
             await self._execute(
                 "UPDATE runs SET status=%s,result=%s WHERE run_id=%s",
-                ("completed" if current else "superseded", Jsonb(result), snapshot["run_id"]),
+                (
+                    "completed" if current else "superseded",
+                    Jsonb(result) if result is not None else None,
+                    snapshot["run_id"],
+                ),
             )
             if not current:
                 return None
-            queued_ids = snapshot.get("queued_event_ids", [])
-            visible_ids = {item["record_id"] for item in snapshot.get("messages", [])}
+            queued = snapshot.get("queued_event_ids", ())
+            queued_ids = set(queued)
             if (
                 snapshot.get("context_overflow")
-                or not queued_ids
-                or len(queued_ids) != len(set(queued_ids))
+                or len(queued_ids) != len(queued)
                 or len(queued_ids) != snapshot["queued_count"]
-                or not set(queued_ids) <= visible_ids
-                or min(queued_ids) <= row["last_processed"]
-                or max(queued_ids) != snapshot["last_event_id"]
+                or snapshot["last_event_id"] not in queued_ids
+                or not queued_ids.issubset(item["record_id"] for item in snapshot["messages"])
             ):
                 raise AppError("incomplete_snapshot", 502)
-            pending = await self._one(
-                "SELECT COUNT(*) AS count FROM events WHERE scope=%s AND record_id>%s "
-                "AND record_id<=%s AND status='queued'",
+            # Check the entire pending interval in one statement. A mismatch
+            # rolls back all updates, including the run status above.
+            confirmed = await self._all(
+                "UPDATE events SET status='handled' WHERE scope=%s "
+                "AND record_id>%s AND record_id<=%s AND status='queued' RETURNING record_id",
                 (key.scope, row["last_processed"], snapshot["last_event_id"]),
             )
-            if pending["count"] != len(queued_ids):
-                raise AppError("incomplete_snapshot", 502)
-            confirmed = await self._all(
-                "UPDATE events SET status='handled' WHERE scope=%s AND record_id=ANY(%s) "
-                "AND record_id>%s AND record_id<=%s AND status='queued' RETURNING record_id",
-                (key.scope, queued_ids, row["last_processed"], snapshot["last_event_id"]),
-            )
-            if {item["record_id"] for item in confirmed} != set(queued_ids):
+            if {item["record_id"] for item in confirmed} != queued_ids:
                 raise AppError("incomplete_snapshot", 502)
             await self._execute(
                 "UPDATE conversations SET last_processed=%s WHERE scope=%s",
@@ -550,6 +579,8 @@ class Store:
                     (key.scope,),
                 )
                 await self._cancel([key.scope])
+            if result["status"] == "no_reply":
+                await self._schedule_memory(key.scope, snapshot["last_event_id"], now, capacity)
             if result["status"] != "reply":
                 return None
             send_id = uuid.uuid4().hex
@@ -660,14 +691,7 @@ class Store:
                 await self._execute(
                     "UPDATE conversations SET revision=revision+1 WHERE scope=%s", (key.scope,)
                 )
-                try:
-                    await self._enqueue(
-                        "memory", key.scope, now, {"source_version": version}, capacity=capacity
-                    )
-                except AppError as exc:
-                    if exc.code != "queue_full":
-                        raise
-                    await self._audit(key.scope, "memory_queue_full", now)
+                await self._schedule_memory(key.scope, version, now, capacity)
             await self._audit(
                 row["scope"],
                 "delivery_reconciled" if reconciliation else "delivery_result",
@@ -702,36 +726,175 @@ class Store:
     async def _memories(self, scope):
         return await self._all("SELECT * FROM memories WHERE scope=%s ORDER BY memory_id", (scope,))
 
+    async def _schedule_memory(self, scope, version, now, capacity):
+        try:
+            await self._enqueue(
+                "memory", scope, now, {"source_version": version}, capacity=capacity
+            )
+        except AppError as exc:
+            if exc.code != "queue_full":
+                raise
+            await self._audit(scope, "memory_queue_full", now)
+
     async def memories(self, key):
         async with self._gate:
             return await self._memories(key.scope)
 
-    async def memory_context(self, key, version, limit):
+    async def relationship_memories(self, key, *, history=False, limit=50, before=None):
         async with self._gate:
-            rows = await self._all(
-                "SELECT * FROM events WHERE scope=%s AND record_id<=%s AND status!='echo' ORDER BY record_id DESC LIMIT %s",
-                (key.scope, version, limit),
+            return await relationships.list_memories(
+                self, key.scope, history=history, limit=limit, before=before
             )
-            return [{**row["payload"], "record_id": row["record_id"]} for row in reversed(rows)]
 
-    async def save_memories(self, key, version, items, now):
+    async def relationship_timeline(self, key, *, topic=None, limit=50, before=None):
+        async with self._gate:
+            return await relationships.timeline(
+                self, key.scope, topic=topic, limit=limit, before=before
+            )
+
+    async def relationship_profile(self, key):
+        async with self._gate:
+            self_id, after = self._style_sources.get(key.scope, (None, 0))
+            return await relationships.profile(self, key.scope, self_id=self_id, after=after)
+
+    async def writing_style(self, key):
+        if key.scope not in self._style_sources:
+            return {"state": "disabled"}
+        self_id, after = self._style_sources[key.scope]
+        # Same gate as ingestion: a new manual send can never race a stale
+        # cache fill. Only aggregate statistics survive the initial read.
+        async with self._gate:
+            cached = self._writing_styles.get(key.scope)
+            if cached is None:
+                rows = await self._all(
+                    """SELECT record_id,text FROM events e JOIN conversations c USING(scope)
+                       WHERE scope=%s AND record_id>greatest(c.relationship_start,%s)
+                         AND direction='outbound' AND status='handoff'
+                         AND payload->>'origin'='human' AND payload->>'sender_id'=%s
+                         AND payload->>'client_send_id' IS NULL
+                         AND payload->>'message_type'='text' AND payload->>'conversation_type'='direct'
+                         AND char_length(text)<=240
+                       ORDER BY record_id DESC LIMIT %s""",
+                    (key.scope, after, self_id, writing_style.WINDOW),
+                )
+                history = self._style_history.get(key.scope, style_history.History())
+                live = (
+                    await self._exchanges(key.scope, self_id, after, rows[0]["record_id"])
+                    if rows
+                    else ()
+                )
+                cached = history.learn(rows, live)
+                self._writing_styles[key.scope] = cached
+            return deepcopy(cached)
+
+    async def _exchanges(self, scope, self_id, after, latest):
+        # Keep *all* intervening events as barriers, including bot echoes and
+        # handled inputs (a channel need not echo automated sends). Anchor the
+        # window at the manual reply, so further bot traffic cannot age it out.
+        events = await self._all(
+            """SELECT CASE
+                    WHEN payload->>'client_send_id' IS NOT NULL
+                      OR payload->>'conversation_type' IS DISTINCT FROM 'direct'
+                      OR payload->>'message_type' IS DISTINCT FROM 'text' THEN 'other'
+                    WHEN direction='outbound' AND status='handoff'
+                      AND payload->>'origin'='human' AND payload->>'sender_id'=%s THEN 'self'
+                    WHEN direction='inbound' AND status IN ('ignored_mode','ignored_control')
+                      AND payload->>'origin'='peer' AND payload->>'sender_id'<>%s THEN 'peer'
+                    ELSE 'other' END AS speaker,
+                    CASE WHEN char_length(text)<=240 THEN text ELSE '' END AS body,
+                    COALESCE((payload->>'occurred_at')::timestamptz, received_at) AS at_time
+               FROM events e JOIN conversations c USING(scope)
+               WHERE scope=%s AND record_id>greatest(c.relationship_start,%s) AND record_id<=%s
+               ORDER BY record_id DESC LIMIT %s""",
+            (self_id, self_id, scope, after, latest, response_patterns.EVENT_WINDOW),
+        )
+        return response_patterns.exchanges(
+            (e["speaker"], e["body"], e["at_time"]) for e in reversed(events)
+        )
+
+    async def semantic_page(self, key, before, *, limit):
+        async with self._gate:
+            return await self._all(
+                """SELECT memory_id,topic,content,quote FROM relationship_memories
+                   WHERE scope=%s AND is_current AND status<>'retracted' AND memory_id<%s
+                   ORDER BY memory_id DESC LIMIT %s""",
+                (key.scope, before or 2**63 - 1, limit),
+            )
+
+    async def recall(self, key, text, *, scores=None):
+        async with self._gate:
+            return await relationships.recall(self, key.scope, text, scores or {})
+
+    async def edit_relationship_memory(self, key, change, expected_id, now):
+        async with self.transaction():
+            (memory_id,) = await relationships.apply_changes(
+                self,
+                key.scope,
+                0,
+                change.source_event_id,
+                [change],
+                timestamp(now),
+                operator=True,
+                expected_id=expected_id,
+            )
+            await self._audit(key.scope, "relationship_memory_edited", now, memory_id=memory_id)
+            return memory_id
+
+    async def memory_batch(self, key, version, limit):
+        """Take unprocessed sources oldest first, even when pending jobs were coalesced."""
+        async with self._gate:
+            state = await self._one(
+                "SELECT memory_version,relationship_start FROM conversations WHERE scope=%s",
+                (key.scope,),
+            )
+            if state["memory_version"] >= version:
+                return None
+            after = max(state["memory_version"], state["relationship_start"])
+            fresh = await self._all(
+                f"""SELECT record_id, payload, received_at FROM events
+                    WHERE scope=%s AND record_id>%s AND record_id<=%s
+                      AND {relationships.ELIGIBLE_SOURCE}
+                    ORDER BY record_id LIMIT 41""",
+                (key.scope, after, version),
+            )
+            end = fresh[39]["record_id"] if len(fresh) > 40 else version
+            fresh = fresh[:40]
+            rows = await self._all(
+                "SELECT record_id,payload,received_at FROM events WHERE scope=%s AND record_id<=%s "
+                "AND status!='echo' ORDER BY record_id DESC LIMIT %s",
+                (key.scope, end, limit),
+            )
+            merged = {row["record_id"]: row for row in [*rows, *fresh]}
+            return end, [merged[i] for i in sorted(merged)], [row["record_id"] for row in fresh]
+
+    async def save_memories(self, key, version, items, now, *, changes=()):
         async with self.transaction():
             row = await self._one(
-                "SELECT memory_version FROM conversations WHERE scope=%s", (key.scope,)
+                "SELECT memory_version,relationship_start FROM conversations WHERE scope=%s FOR UPDATE",
+                (key.scope,),
             )
             if row["memory_version"] >= version:
                 return
-            if any(not item.source_event_ids for item in items):
-                raise AppError("invalid_memory_evidence", 502)
-            cited = sorted({source for item in items for source in item.source_event_ids})
-            allowed = await self._all(
-                "SELECT record_id FROM events WHERE scope=%s AND record_id<=%s AND record_id=ANY(%s)",
-                (key.scope, version, cited),
-            )
-            if {row["record_id"] for row in allowed} != set(cited):
-                raise AppError("invalid_memory_evidence", 502)
-            await self._execute("DELETE FROM memories WHERE scope=%s", (key.scope,))
+            if items:
+                # MemoryItem already requires at least one citation. Here we
+                # verify that all citations belong to this conversation/version.
+                cited = {source for item in items for source in item.source_event_ids}
+                allowed = await self._all(
+                    "SELECT record_id FROM events WHERE scope=%s AND record_id<=%s AND record_id=ANY(%s)",
+                    (key.scope, version, list(cited)),
+                )
+                if {event["record_id"] for event in allowed} != cited:
+                    raise AppError("invalid_memory_evidence", 502)
             created_at = timestamp(now)
+            await relationships.apply_changes(
+                self,
+                key.scope,
+                max(row["memory_version"], row["relationship_start"]),
+                version,
+                changes,
+                created_at,
+            )
+            await self._execute("DELETE FROM memories WHERE scope=%s", (key.scope,))
             async with self.db.cursor() as cursor:
                 await cursor.executemany(
                     "INSERT INTO memories(scope,kind,content,source_event_ids,source_version,created_at) VALUES(%s,%s,%s,%s,%s,%s)",

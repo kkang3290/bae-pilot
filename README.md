@@ -32,9 +32,43 @@ uv run --locked baepilot demo
 
 也可以不使用 Docker，直接设置指向现有专用开发数据库的 `BAEPILOT_DATABASE_URL`。数据库与角色需预先存在，并允许在该开发库内创建 schema。Compose 只绑定 loopback，使用持久卷；正常停止用 `docker compose stop postgres`。不要将示例的开发数据库超级用户用于生产，也不要随意删除卷；已有卷的密码不会随环境变量重新生成而自动改变。
 
-`pyproject.toml` 声明依赖，`uv.lock` 是唯一依赖锁文件；开发工具位于 `dev` dependency group，Anthropic SDK 保持可选。上述 `--all-extras` 安装完整验收环境，但不会启用真实模型。日常使用 `uv add` / `uv remove` 修改依赖、`uv run --locked` 运行命令，不手改锁文件或混用其他安装器。依赖与构建策略见 [开发文档](docs/development.md)。不需要 Redis。
+`pyproject.toml` 声明依赖，`uv.lock` 是唯一依赖锁文件。开发工具位于 `dev` dependency group，Anthropic SDK 和本地语义检索依赖均可选。上述 `--all-extras` 安装完整验收依赖，不会调用外部对话模型或下载检索模型文件。日常使用 `uv add` / `uv remove` 修改依赖、`uv run --locked` 运行命令，不手改锁文件或混用其他安装器。依赖与构建策略见 [开发文档](docs/development.md)。不需要 Redis。
 
 `demo` 使用新建的临时 PostgreSQL schema 和合成消息，检查自动回复、复杂路径、事件去重、人工接管和未知投递核对；退出前核对所有权标记并清理自己的 schema，不读写正式业务 schema。它只读取数据库 URL，不继承外部模型配置。数据库不可用时明确失败，不使用替代存储。
+
+## 长期关系记忆
+
+除了近期对话快照，BaePilot 会按会话保存双方的重要经历、各自的偏好、约定和明确表达的感受。询问过去时，可以对照同一件事前后的原话。询问两人一路走来的经历时，会按时间挑选共同经历。可通过[关系时间线](docs/relationship-memory.md#关系时间线)核对日期、陈述者和原文。模型仍可能漏记或误解，可通过管理 API 查证和补记。
+
+**旧库升级**请先停止服务并备份，再执行下方的 `init-db`。v1、v2 升级到 v3 都不会批量分析已有聊天。新库直接初始化为 v3。详见[设计、离线示例和手动补记](docs/relationship-memory.md)。
+
+### 动态关系画像
+
+Agent 会区分日常安慰、双方分歧和一次性的沟通要求。例如，对方平时希望先听他说完，今天明确要建议，本轮就按今天的要求来。下次他没有另说时，仍可参考原来的偏好。
+
+画像从已有 v3 偏好和双方真实发言生成，沿用原话、版本、更正与撤回机制。无需新增迁移或对话模型调用。详见[画像设计、查询与离线示例](docs/relationship-profile.md)。
+
+### 个性化语言风格和回应习惯
+
+Agent 可以从同一会话里本人手动发出的消息学习措辞，也会结合对方上文，观察你平时怎么接梗、怎么安慰、怎么陪人做选择。比如有人习惯先问「你更看重什么」，有人更常先比较利弊，再提一个小实验。新习惯权重更高。已有 v3 库可以直接使用，无需额外模型调用。
+
+在仓库根目录执行下面的命令，可以对比两组不同聊天记录对同一句「我又赖床了哈哈」的影响，再看遇到委屈和选择题时怎么回应。预览使用合成数据和 Fake，无需数据库，也不会发消息。
+
+```bash
+uv run --locked python examples/style_preview.py
+```
+
+可以照着[双人对话样例](examples/style_history.json)整理自己的记录，[先在本地预览，再按会话开启](docs/writing-style.md)。也可以只用服务收到的日常消息，随时查看、关闭学习或指定从哪条消息之后重新开始。
+
+### 本地语义检索
+
+为了让「第一次一起出去玩」也能找到「第一次旅行」，可在项目根目录运行一次下列命令，下载并校验约 24 MB 的中文检索模型。安装不读聊天，不需要数据库或模型 API Key。
+
+```bash
+uv run --locked --extra semantic baepilot --config config.example.toml setup-semantic
+```
+
+启动时使用 `--extra semantic` 或 `--all-extras`。默认 `auto` 在文件和依赖就绪时结合本地向量与关键词检索，缺少模型时保留原有关键词检索。服务和测试不会自动下载模型。详见[检索模式与限制](docs/relationship-memory.md#本地语义检索)。
 
 ## 启动本地 API
 
@@ -43,7 +77,7 @@ uv run --locked baepilot demo
 ```bash
 export BAEPILOT_API_TOKEN="$(uv run --locked python -c 'import secrets; print(secrets.token_urlsafe(32))')"
 uv run --locked baepilot --config config.example.toml init-db
-uv run --locked baepilot --config config.example.toml serve
+uv run --locked --extra semantic baepilot --config config.example.toml serve
 ```
 
 默认监听 `127.0.0.1:8765`，只支持单进程、单 Uvicorn worker。默认业务 schema 为 `baepilot`，可用 `BAEPILOT_DATABASE_SCHEMA` 覆盖。除 `/healthz` 外，管理和数据接口需要 Bearer token。`.env.example` 只是模板，应用不会自动加载 `.env`；Docker Compose 自身有独立的 `.env` 加载规则。
@@ -65,20 +99,20 @@ curl -sS \
 
 ## 框架包含什么
 
-- 编译执行的 LangGraph：普通短路径、复杂专家路径、短路径升级、一次审核重写上限。
+- LangGraph 按本轮全部消息选路。简单问候可直接生成，复杂对话经过理解、策略、表达和审核，最多改写一次。
 - 五种逻辑角色：Understanding、Strategy、Talk、Review、异步 Memory。
 - PostgreSQL 事件、会话修订号、持久任务、运行记录、Outbox、带来源的记忆、审计和 Mock 回执。
 - 原生 JSONB、BIGINT identity/来源数组、TIMESTAMPTZ、短事务和会话级实例锁。
 - 精确会话白名单、自动回复、暂停、停止、本人接管、自身回声过滤。
-- 连续消息合并、过期草稿失效、同会话串行处理、有限后台重试。
-- 分角色上下文投影、按预算整条折叠历史、完整保护当前消息/记忆/事实证据，确定性超限不重试。
+- 连续消息合并，同会话串行处理。新消息或接管会打断旧轮生成，发送前仍校验修订号。
+- 分角色上下文投影、按预算整条折叠历史、完整保护当前消息/近期快照/事实证据，确定性超限不重试。
 - 未知投递阻塞与核对，不把超时当成可直接重发的失败。
 - Mock Connector、明确不可用的微信边界、Fake Provider、显式启用的 Anthropic Provider。
 - 本地管理 API、CLI、合成演示和真实 PostgreSQL 行为测试。
 
-记忆目前是“最近消息提炼的结构化快照”，不是知识图谱或检索式长期记忆。LangGraph 的执行图不等于图数据库。选型、更新语义和后端迁移边界见 [数据库与记忆](docs/database.md)。
+Memory 同一次后台调用可以同时产出近期快照和长期变更。积压时按来源分批，可能增加后台请求。前台与后台共用本地混合检索。存储与迁移见 [数据库与记忆](docs/database.md)。
 
-前台上下文优先做工程裁减，而不是每轮新增摘要调用：最近历史窗口之外的本轮待处理消息也必须完整可见；最近 outbound、已有记忆和被采用事实的原文始终保护。默认 32,000 字符硬限，超过 90% 才整理可选历史，通常以 80% 为目标。必要内容仍放不下则本轮失败并按 revision 接管，不原样重试。字符不是 token，窗口和折叠也不是语义无损；策略、来源校验及未实现的摘要/检索边界见 [上下文管理](docs/context.md)。
+前台上下文优先做工程裁减，而不是每轮新增摘要调用：最近历史窗口之外的本轮待处理消息也必须完整可见；最近 outbound、近期快照和被采用事实的原文始终保护。默认 32,000 字符硬限，超过 90% 才整理可选历史，通常以 80% 为目标。必要内容仍放不下则本轮失败并按 revision 接管，不原样重试。字符不是 token，窗口和折叠也不是语义无损；策略、来源校验及未实现的摘要/检索边界见 [上下文管理](docs/context.md)。
 
 ## 真实模型是显式选项
 
@@ -108,6 +142,7 @@ uv run --locked baepilot demo
 | 文档 | 内容 |
 |---|---|
 | [架构](docs/architecture.md) | 分层、状态机、持久化与恢复 |
+| [长期关系记忆](docs/relationship-memory.md) | 保存经历、偏好、约定，检索、补记和更正 |
 | [数据库与记忆](docs/database.md) | PostgreSQL、事务/锁、图数据库区别、记忆限制 |
 | [Agent](docs/agents.md) | 角色、输出、路由与记忆 |
 | [上下文管理](docs/context.md) | 分角色输入、预算、历史折叠、来源保护与超限处理 |

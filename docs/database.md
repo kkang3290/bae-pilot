@@ -14,8 +14,10 @@ BaePilot 仅使用 PostgreSQL，驱动为 Psycopg 3 的异步连接；数据库�
 | `runs` | 图执行结果及显式递增的 `run_seq` |
 | `outbox` | 发送意图、明确的 bigint `cursor`、投递状态和时间 |
 | `memories` | 当前结构化记忆快照、来源 ID、源版本 |
+| `relationship_memories` | 长期记忆版本、陈述者、逐字引文、发生日期、时间线可见性、状态和检索词项 |
+| `relationship_timeline` | 视图。按来源事件补充发言时间和排序日期，排除纠错替换和已撤回的记录 |
 | `audit_log`、`mock_receipts` | 审计与独立 Mock 收件回执 |
-| `schema_version` | 存储布局版本，当前为 1 |
+| `schema_version` | 存储布局版本，当前为 3 |
 
 消息 payload、角色结果、任务 payload 和审计 details 使用 `JSONB`；来源 ID 为 `BIGINT[]`；数据库时间使用 `TIMESTAMPTZ`。仓储在边界转换到现有应用/API 的 Unix 秒数，因此限流、TTL 和可控测试时钟保持原有语义。Identity 序号允许因回滚出现空洞，不应把它当连续计数。
 
@@ -27,7 +29,7 @@ BaePilot 仅使用 PostgreSQL，驱动为 Psycopg 3 的异步连接；数据库�
 |---|---|---|
 | LangGraph 执行图 | 先调用哪个角色、是否重写或接管 | 已实现，不要求图数据库 |
 | 知识图谱/图数据库 | 谁与谁有什么关系、某事件涉及哪些实体、多跳关联 | 未实现；不是使用 Agent 记忆的必需条件 |
-| 向量检索 | 找到与当前话题语义相关的旧消息或记忆 | 未实现；可后续考虑 pgvector 等方式 |
+| 本地向量检索 | 找到与当前话题语义相关的长期记忆 | 可选，进程内计算和缓存，无需安装 pgvector |
 
 关系库按表、键、约束和 JOIN 组织数据，擅长事务性状态修改；图数据库按节点、边和属性组织数据，擅长可变深度路径与多跳关系查询。图数据库也可提供事务，但“消息入库 + 任务排队”“运行结果 + Outbox”“确认成功 + 记忆任务”这些现有边界用关系模型可以直接表达。
 
@@ -35,11 +37,11 @@ BaePilot 仅使用 PostgreSQL，驱动为 Psycopg 3 的异步连接；数据库�
 
 PostgreSQL 也能用实体表、关系表和递归查询表达图。只有实际出现大量复杂、多跳的图查询需求，才需要评估独立图数据库；不必为了“记忆”这个名字引入第二套基础设施。
 
-## 记忆算法没有因换库而升级
+## 近期快照和长期关系记录
 
-仍然是：明确发送成功后创建 memory 任务 → 按源版本读取同会话最近消息（默认 40 条，去 echo）→ Memory 角色提取最多 20 项 statement / summary / inference → 校验窗口证据和数据库归属 → 版本检查后整批替换当前记忆。
+近期快照仍按版本整批替换。长期记录按 `scope + category + subject + topic` 维护历史。部分唯一索引保证每个主题只有一条当前记录，更新和撤回保留旧版本。引用编号通过外键关联事件，写入时还检查会话归属、原话、方向、主体和版本。
 
-Memory 输入不含旧记忆，因此不是长期事实增量合并。早期信息会随窗口滚动从记忆快照中消失，即使原始消息还在 events。来源有效也不证明模型解释一定正确。当前 Fake 只验证流程。长期事实合并、纠正、遗忘和按话题检索需要单独设计与评估。
+检索使用 PostgreSQL 的词项数组和 GIN 索引，补充近期有效的经历、约定和偏好。回顾时按同一主题关联时间线中的早期阶段。启用本地语义检索后，数据库还会合并同一会话的语义候选，重新检查当前版本和撤回状态。向量不写入数据库。后台每批原子写入长期增量、近期快照和处理进度。空的 changes 不会删除旧的长期记录。详见[长期关系记忆](relationship-memory.md)。
 
 ## 事务与实例约束
 
@@ -55,7 +57,7 @@ Memory 输入不含旧记忆，因此不是长期事实增量合并。早期信�
 
 - `BAEPILOT_DATABASE_URL`：含明确数据库名的 `postgresql://...` 或 `postgres://...` URL；在配置对象中作为 SecretStr 隐藏。密码特殊字符需要 URL 编码。
 - `BAEPILOT_DATABASE_SCHEMA`：默认 `baepilot`；限定小写安全标识，拒绝 public、information_schema、pg_*。只访问该专用 schema。
-- `init-db` 在已存在的数据库内创建 schema 和表；**不会创建数据库或角色**。空 schema 首次初始化；不兼容版本或没有版本信息的非空 schema 拒绝打开，不覆盖既有表。
+- `init-db` 在已存在的数据库内创建 schema、表和视图。**不会创建数据库或角色**。空 schema 初始化为 v3。旧 v1、v2 库先停服备份，再显式执行 init-db 原子升级。其他版本或没有版本信息的非空 schema 拒绝打开。
 - URL 可通过 TOML 的 `database_url` 设置，但真实密码应放环境变量。不要在日志、issue 或聊天中粘贴连接串。
 
 本地合成开发启动见 README 的 Docker Compose 示例。Compose 只绑定 loopback，数据库卷持久化；修改环境密码不会自动修改已有卷内的角色密码。正常用 `docker compose stop postgres` 停止，不随意删除 volume。

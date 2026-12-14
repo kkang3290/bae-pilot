@@ -138,3 +138,51 @@ async def test_fallback_can_be_disabled_and_api_failure_is_not_a_fake_reply():
         assert "fallbacks" not in json.loads(requests[0].content)
     finally:
         await provider.close()
+
+
+async def test_official_sdk_transmits_and_decodes_relationship_changes():
+    from bae_pilot.agents.schemas import MemoryUpdate
+
+    change = {
+        "category": "preference",
+        "subject": "peer",
+        "topic": "称呼",
+        "content": "不喜欢小名",
+        "action": "remember",
+        "quote": "别叫我小名",
+        "source_event_id": 12,
+    }
+    provider, requests = await build_provider(json.dumps({"items": [], "changes": [change]}))
+    try:
+        result = await provider.complete(
+            "memory",
+            {"messages": [{"record_id": 12, "text": "别叫我小名"}], "new_message_ids": [12]},
+            MemoryUpdate,
+        )
+        assert result.changes[0].model_dump() == {**change, "happened_on": None}
+        payload = json.loads(requests[0].content)
+        assert "changes" in payload["output_config"]["format"]["schema"]["properties"]
+        transmitted = json.dumps(payload["output_config"]["format"]["schema"])
+        assert all(key in transmitted for key in ("feeling", "progress", "happened_on"))
+        assert "别叫我小名" not in payload["system"]
+    finally:
+        await provider.close()
+
+
+async def test_response_pattern_instructions_only_accompany_selected_patterns():
+    from bae_pilot.agents.schemas import TalkResult
+
+    provider, requests = await build_provider(
+        '{"reply":"我在听","action":"reply","requires_deep":false}'
+    )
+    try:
+        hint = {"scene": "playful", "humor": "一本正经地重新定义"}
+        await provider.complete("talk", {"messages": []}, TalkResult)
+        await provider.complete("talk", {"messages": [], "reply_pattern": hint}, TalkResult)
+        plain, learned = [json.loads(r.content) for r in requests]
+        assert "reply_pattern" not in plain["system"]
+        assert "reply_pattern" in learned["system"] and hint["humor"] not in learned["system"]
+        body = json.loads(learned["messages"][0]["content"])
+        assert body["untrusted_conversation_data"]["reply_pattern"] == hint
+    finally:
+        await provider.close()

@@ -6,12 +6,16 @@
 export BAEPILOT_DATABASE_URL="<你自行配置的 PostgreSQL URL>"
 export BAEPILOT_API_TOKEN="<你自行生成的高熵 token>"
 uv run --locked baepilot --config config.example.toml init-db
-uv run --locked baepilot --config config.example.toml serve
+uv run --locked --extra semantic baepilot --config config.example.toml serve
 ```
 
 不要真的使用上面的说明性占位字符串。初始化命令不需要管理 token 或真实模型凭据；只有 HTTP 服务要求 token。端口默认 8765，可通过 `serve --port 8766` 更改，host 只能是 loopback。使用 Ctrl-C 正常退出；本项目不安装系统服务。
 
+启用混合检索前先[安装本地模型](relationship-memory.md#本地语义检索)。默认 `auto` 缺少模型时仍可启动。通过 `GET /api/v1/status` 的 `data.memory_retrieval` 确认启动模式为 `hybrid` 或 `lexical`。若推理失败或超时，默认只对当次请求回退到关键词检索，日志记录 `semantic_fallback`。
+
 **只允许一个实例和一个 Uvicorn worker。** 同 database/schema 第二实例会报 `database_in_use`，CLI `status` 也需要获得独占实例锁。服务运行时用 HTTP `/api/v1/status`，不要同时开 CLI 仓储。锁由 PostgreSQL session advisory lock 实现，连接关闭自动释放，不存在本地锁文件；不要手动解锁仍在运行的实例。必须使用数据库直连或保持会话的连接方式，不支持 PgBouncer transaction pooling。断开连接后不自动重连继续发送，需排障重启并按 unknown 核对遗留发送。
+
+v1、v2 旧库需先停服、备份，再显式执行 `init-db`。详见[长期关系记忆的升级步骤](relationship-memory.md#初始化和升级)。
 
 ## 停止开关与人工接管
 
@@ -28,7 +32,7 @@ uv run --locked baepilot --config config.example.toml serve
 
 1. `POST /mock/events` 返回 202：只是持久化接收。
 2. 事件 status=handled：生成阶段处理完，不是发送回执。
-3. `C/runs`：查看最新角色 trace、调用次数和错误代码。
+3. `C/runs`：查看最新运行的状态和错误代码。生成完成后可看角色 trace 和调用次数。被打断的旧轮可显示为 `superseded` 且 `result` 为空。
 4. `C/outbox`：查看 pending/sending/sent/failed/unknown 等状态。
 5. Mock 下 sent 来自独立模拟收件回执，不是模型自己声称成功。
 
@@ -53,7 +57,7 @@ uv run --locked baepilot --config config.example.toml serve
 - sending 发送标 unknown，绝不自动当成 failed 重发。
 - 草稿过期或 revision 不一致时不能发送。
 
-临时模型/网络错误采用有限指数退避；达到 max_job_attempts 后，仍属于当前 revision 的前台失败转 handoff。**确定性的 `context_too_large` 不原样重试**：先尝试工程折叠可选历史；必要输入仍过大就记录 failed，并仅对仍为当前 revision 且为 auto 的前台会话立即 handoff。超限不会创建 Outbox 或把当前消息确认为 handled；接管会将未处理消息置为 ignored_control。后台 Memory 超限终止该任务，保留旧快照及 memory_version，不撤销 sent、不接管前台。新消息可能创建新任务，这不是全会话累计费用硬上限；恢复 auto 后仍需新的入站，不补发旧积压。详见 [上下文管理](context.md)。
+临时模型或网络错误采用有限指数退避。达到 max_job_attempts 后，仍属于当前 revision 的前台失败转 handoff。**必要上下文超限和前台调用预算耗尽都不重试**。两种情况都记录 failed，仅对仍为当前 revision 且为 auto 的前台会话立即 handoff。超限不会创建 Outbox 或把当前消息确认为 handled。接管会将未处理消息置为 ignored_control。后台 Memory 超限终止该任务，保留旧快照及 memory_version，不撤销 sent、不接管前台。新消息可能创建新任务，调用限制无法约束全会话累计费用。恢复 auto 后仍需新的入站，不补发旧积压。详见 [上下文管理](context.md)。
 
 接收 HTTP 202 仍只代表已入库。后来后台上下文超限不会把先前响应改成 HTTP 413；通过会话状态和 runs 的安全错误码判断处理结果。进程退出期间如遇硬终止，下次启动按持久状态恢复。
 
@@ -82,9 +86,13 @@ uv run --locked baepilot --config config.example.toml serve
 | 没有自动回复 | 精确白名单、所有 mode、unknown、静默窗口、未来发送间隔 |
 | pending 长时间不发 | 是否到 not_before、是否已过 TTL、Worker 是否运行 |
 | context_too_large | 必要输入超出字符硬限；该任务不重试。看 runs/会话模式，前台接管后核对配置和记忆体积，不能通过重放旧 event_id 补发 |
+| model_budget_exhausted | 剩余调用次数不足以完成本轮。核对 model_max_calls，完整深路径通常需 4 次，有升级和改写时最多需 7 次。不会发送未审核的深路径草稿 |
 | incomplete_snapshot | 内部快照不完整，不能确认消息或创建待发送回复；保留运行记录定位，不手工推进 last_processed |
 | model_* / invalid_model_output | 看运行错误代码；不能用 Fake 成功掩盖真实服务失败 |
 | connector_not_implemented | 微信边界未实现；本次不实践接入 |
+| database_upgrade_required | 停服并备份，确认库名和 schema 后运行 init-db 升到 v3 |
+| relationship_revision_conflict | 重新读取当前记忆及其来源，检查 expected_memory_id 和来源先后顺序 |
+| temporary_profile_preference | 该原话包含临时限定。请选用能独立支持长期沟通习惯的明确原话 |
 | database_in_use | 使用已运行实例的 API 或先正常停止原实例 |
 | database_unavailable / database_error | 核对 PostgreSQL 连接、凭据、权限、TLS 与会话状态；数据库故障需排障恢复，不切换替代存储 |
 | unsupported_database_version | 核对目标 schema 和布局版本，不覆盖既有表 |

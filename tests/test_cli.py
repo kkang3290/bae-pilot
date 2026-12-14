@@ -76,7 +76,7 @@ def test_database_initialization_and_status(db_config, monkeypatch, capsys):
             sql.SQL("SELECT version FROM {}.schema_version").format(
                 sql.Identifier(db_config["database_schema"])
             )
-        ).fetchone() == (1,)
+        ).fetchone() == (3,)
 
 
 def test_database_failure_does_not_print_credentials(monkeypatch, capsys):

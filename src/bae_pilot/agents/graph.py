@@ -1,5 +1,6 @@
 """Compiled, side-effect-free generation graph. Dispatch is intentionally outside it."""
 
+import re
 from typing import Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -16,9 +17,26 @@ from bae_pilot.domain import AppError
 from bae_pilot.models.base import complete_role
 from bae_pilot.models.context import prepare_context
 
+_GREETING = re.compile(r"(?:你好|嗨|早安|晚安|谢谢)[！!。]?|在吗[？?]?")
+
+
+def _current_turn(context):
+    """Select exactly the new inbound messages, in the same order as the model sees them."""
+    inbound = [m for m in context["messages"] if m["direction"] == "inbound"]
+    if "queued_event_ids" in context:
+        queued = context["queued_event_ids"]
+        ids = set(queued)
+        inbound = [m for m in inbound if m["record_id"] in ids]
+        if len(ids) != len(queued) or len(inbound) != len(queued):
+            raise AppError("invalid_context_sources", 502)
+    if not inbound:
+        raise AppError("invalid_context_sources", 502)
+    return inbound
+
 
 class TurnState(TypedDict, total=False):
     context: dict
+    current_turn_ids: list[int]
     required_ids: set[int]
     deep: bool
     rewrites: int
@@ -112,8 +130,9 @@ class ConversationGraph:
         reason = ""
         if state.get("understanding", {}).get("needs_handoff") or talk.get("requires_deep"):
             status, reason = "handoff", "needs_human_context"
-        review = state.get("review", {})
-        if review and review["verdict"] != "pass":
+        # A revise verdict applies to the previous draft. A rewrite can choose
+        # silence, but any deep-path reply still needs its own passing review.
+        if status == "reply" and state["deep"] and state.get("review", {}).get("verdict") != "pass":
             status, reason = "handoff", "review_not_passed"
         reply = talk.get("reply", "").strip()
         if status == "reply" and (not reply or len(reply) > self.settings.max_reply_chars):
@@ -130,21 +149,23 @@ class ConversationGraph:
     async def run(self, context: dict[str, Any]):
         if context.get("context_overflow"):
             raise AppError("context_too_large", 413)
-        # Direct callers without a Store snapshot must not accidentally mark all
-        # their input optional. Runtime always supplies the exact queued set.
-        required_ids = set(
-            context.get("queued_event_ids", [m["record_id"] for m in context["messages"]])
-        )
+        current = _current_turn(context)
+        current_ids = [m["record_id"] for m in current]
+        # Direct callers without a Store snapshot keep all history as well.
+        required_ids = set(current_ids)
+        if "queued_event_ids" not in context:
+            required_ids.update(m["record_id"] for m in context["messages"])
         if context.get("outbound_anchor_id") is not None:
             required_ids.add(context["outbound_anchor_id"])
-        peer = [m for m in context["messages"] if m["direction"] == "inbound"]
-        greeting = peer[-1]["text"].strip() if peer else ""
-        deep = greeting not in {"你好", "嗨", "早安", "晚安", "在吗", "谢谢"}
+        deep = not all(
+            m["message_type"] == "text" and _GREETING.fullmatch(m["text"].strip()) for m in current
+        )
         # Never inherit LangSmith tracing from the shell: fake/offline runs must stay local.
         with tracing_context(enabled=False):
             state = await self.compiled.ainvoke(
                 {
                     "context": context,
+                    "current_turn_ids": current_ids,
                     "required_ids": required_ids,
                     "deep": deep,
                     "rewrites": 0,

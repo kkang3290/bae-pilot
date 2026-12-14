@@ -18,7 +18,7 @@ def emit(value, *, stream=None):
 
 
 async def database_command(settings, command):
-    store = await Store.open(settings)
+    store = await Store.open(settings, migrate=command == "init-db")
     try:
         return await store.status() if command == "status" else {"status": "initialized"}
     finally:
@@ -30,8 +30,9 @@ def main(argv=None):
     parser.add_argument("--config", help="TOML 配置路径")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("demo", help="PostgreSQL 临时 schema 合成闭环，不读取外部模型配置")
-    commands.add_parser("init-db", help="初始化数据库（不调用模型）")
+    commands.add_parser("init-db", help="初始化或升级数据库（不调用模型）")
     commands.add_parser("status", help="数据库状态；运行服务时使用 HTTP 状态接口")
+    commands.add_parser("setup-semantic", help="下载并校验本地中文检索模型，不读取聊天或连接数据库")
     serve = commands.add_parser("serve", help="启动单进程本地管理 API")
     serve.add_argument("--host", choices=["127.0.0.1", "::1"], default="127.0.0.1")
     serve.add_argument("--port", type=int, choices=range(1, 65536), default=8765, metavar="PORT")
@@ -43,7 +44,12 @@ def main(argv=None):
             emit(asyncio.run(run_demo()))
         else:
             settings = load_settings(args.config)
-            if args.command == "serve":
+            if args.command == "setup-semantic":
+                from bae_pilot.models.semantic import install
+
+                install(settings.semantic_model_dir)
+                emit({"status": "verified", "model": "bge-small-zh-v1.5"})
+            elif args.command == "serve":
                 import uvicorn
 
                 from bae_pilot.app import create_app

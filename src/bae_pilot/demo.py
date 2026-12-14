@@ -140,7 +140,7 @@ async def run_demo():
                 "connector": "mock",
                 "checks": checks,
                 "deliveries": len(await runtime.store.outbox(first.key)),
-                "note": "仅验证框架流程；未连接微信、未调用真实模型。",
+                "note": "仅验证框架流程，未连接微信或调用外部对话模型。",
             }
         finally:
             await runtime.close()

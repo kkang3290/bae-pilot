@@ -8,7 +8,6 @@ from pydantic import BaseModel, ValidationError
 
 from bae_pilot.domain import AppError
 from bae_pilot.models.context import context_chars
-from bae_pilot.models.context import model_messages as model_messages
 
 logger = logging.getLogger(__name__)
 T = TypeVar("T", bound=BaseModel)

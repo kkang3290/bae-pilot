@@ -42,6 +42,8 @@ account_id = "demo-account"
 conversation_id = "demo-chat"
 mode = "auto"
 style = "自然、简短、认真倾听；不虚构经历或承诺。"
+style_learning = true
+style_learning_after = 0
 ```
 
 - 账号标识与平台上的本人发送者标识 `self_id` 不一定相同。
@@ -50,6 +52,9 @@ style = "自然、简短、认真倾听；不虚构经历或承诺。"
 - `mode` 是会话**首次入库**时的初始模式。后续模式保存在数据库，重启不会被 TOML 重置；用管理 API 修改。
 - 从配置移除规则会撤销下一次生成/发送认领权限，但无法撤回已经进入渠道调用的消息。改配置需要重启。
 - 风格只是模型输入，不能扩大权限、选择收件人、越过程序限制。
+- `style_learning` 默认开启。只从本人手动发言学习表达和回应习惯，对方上文用于判断场景。设为 false 后跳过文件和学习，关系画像也不再统计本人的表达习惯。
+- `style_learning_after` 默认 0。设置为正的本地 record_id 后，只有此编号之后的消息可以用来学习，配对两端都受限。此时跳过没有本地编号的导入文件。
+- `style_history_file` 默认不设置。可指向本人整理的单个会话文件，例如 `".runtime/my-chat.json"`。相对路径从进程工作目录解析。开启且起点为 0 时在服务启动阶段检查文件、账号、本人标识和会话，读取失败会报 `invalid_style_history`。修改后重启生效。详见[语言风格学习](writing-style.md)。
 - 标识符只允许 `A-Z a-z 0-9 _ . : @ -`，长度 1–128；接入真实平台时应建立稳定的标识映射，而非直接用任意显示名称。
 
 ### 模式
@@ -75,14 +80,23 @@ style = "自然、简短、认真倾听；不虚构经历或承诺。"
 | `reply_ttl_s` | 60 | 生成后回复有效期；认领前过期则取消 |
 | `max_parallel` | 4 | 前台任务并发，1–32；另有最多一个后台记忆槽 |
 | `max_pending_jobs` | 1000 | pending/running 持久任务容量，1–10000 |
-| `max_job_attempts` | 3 | 可重试任务的有限尝试，1–5；context_too_large 不重试，SDK 网络重试另计 |
+| `max_job_attempts` | 3 | 可重试任务最多尝试 1–5 次。上下文超限和前台调用预算耗尽不重试，SDK 网络重试另计 |
 | `max_reply_chars` | 1200 | 回复字符上限，不能高于统一发送契约的 1200 |
-| `context_message_limit` | 40 | 前台可选历史的最近窗口/后台 Memory 提取窗口，1–200；前台另加全部 queued 及最近 outbound |
+| `context_message_limit` | 40 | 前台可选历史和后台背景的最近窗口，1–200。前台另加全部 queued 及最近 outbound，后台另取新来源 |
 | `max_context_chars` | 32000 | 序列化角色上下文的硬字符预算，1000–200000；不是 token 或完整 API 请求预算 |
 
-前台请求含覆盖说明，在 90% 硬预算以内不折叠；超过才整条折叠最旧的可选历史，通常以 80% 为目标。全部 queued、最近 outbound、完整记忆、风格及必要角色结果/事实原文始终保护。必要骨架已超过 80% 时只要求满足硬限，不为不可达目标删光可选历史；必要输入超过硬限则 `context_too_large`，该任务只尝试一次，仍属当前 revision 的前台运行立即转 handoff。Memory 保留原提取窗口，超限终止任务而不清空旧快照、不接管前台。阈值是固定比例，不增加配置项，详见 [上下文管理](context.md)。
+前台请求含覆盖说明，在 90% 硬预算以内不折叠；超过才整条折叠最旧的可选历史，通常以 80% 为目标。全部 queued、最近 outbound、完整近期快照、风格及必要角色结果/事实原文始终保护。必要骨架已超过 80% 时只要求满足硬限，不为不可达目标删光可选历史；必要输入超过硬限则 `context_too_large`，该任务只尝试一次，仍属当前 revision 的前台运行立即转 handoff。Memory 对积压按完整来源分批，仍超限则终止任务并保留已保存的进度，不接管前台。阈值是固定比例，不增加配置项，详见 [上下文管理](context.md)。
 
-`context_message_limit` 不是本轮待处理消息数上限，更不是无限长历史；没有检索式长期记忆。字符测量使用 `len(json.dumps(context, ensure_ascii=False))`，包含折叠标记，不包含系统提示词、输出 Schema、完整 API 包装或输出 token；不要按字符/4 宣称满足模型窗口。事件文本上限 4000 字符，HTTP 请求体总上限 65536 字节。API 每实例 120 次/60 秒的简易尝试计数包括错误 token，`/healthz` 不计；并不是抗公网攻击方案。
+`context_message_limit` 不是本轮待处理消息数上限，更不是无限长历史；[长期关系记忆](relationship-memory.md)每次检索最多 8 条，占用不超过 4096 个 JSON 字符和上下文预算的 25%。字符测量使用 `len(json.dumps(context, ensure_ascii=False))`，包含折叠标记，不包含系统提示词、输出 Schema、完整 API 包装或输出 token；不要按字符/4 宣称满足模型窗口。事件文本上限 4000 字符，HTTP 请求体总上限 65536 字节。API 每实例 120 次/60 秒的简易尝试计数包括错误 token，`/healthz` 不计；并不是抗公网攻击方案。
+
+## 本地语义检索
+
+| 配置项 | 默认值 | 行为 |
+|---|---|---|
+| `semantic_retrieval` | `auto` | 本地模型可用时混合检索，缺失或推理失败时回退到关键词。可选 `off` 禁用或 `required` 强制使用 |
+| `semantic_model_dir` | `.runtime/bge-small-zh-v1.5` | 相对启动目录解析，包含 `tokenizer.json` 和 `model_quantized.onnx` |
+
+用 `uv run --locked --extra semantic baepilot --config config.example.toml setup-semantic` 安装并校验文件。启动时保留 `--extra semantic`，同时使用 Anthropic 时可用 `--all-extras`。服务不会自动下载模型。详见[检索模式与限制](relationship-memory.md#本地语义检索)。
 
 ## 模型
 
@@ -92,13 +106,13 @@ style = "自然、简短、认真倾听；不虚构经历或承诺。"
 | `model` | `claude-opus-5-5` | 真实模型 ID，不影响 Fake |
 | `model_timeout_s` | 30 | 单角色等待上限；首版渠道发送/查询也复用该超时 |
 | `model_max_tokens` | 2000 | 每次模型请求输出 token 上限 |
-| `model_max_calls` | 8 | 单轮前台图的调用预算，1–12；记忆另有单次调用 |
+| `model_max_calls` | 8 | 每次前台图执行可调用 1–12 次。完整深路径通常需 4 次，含短路径升级、一次改写和复审时需 7 次。记忆按批次另计 |
 | `refusal_fallback` | `true` | 启用 SDK 服务端 refusal fallback；可关闭 |
 
 真实适配使用官方 `anthropic` Python SDK、流式最终消息、adaptive thinking、medium effort 和 JSON Schema 输出。拒绝、截断或结构不合法不能当作有效回复。错误不会自动改用 Fake。
 
 默认 fallback 请求带 `server-side-fallback-2026-07-01` beta 和 `fallbacks="default"`；可能由服务端回退至其他模型并按服务规则计费。可用性、模型权限和费用应在正式接入时核实。本次只做 SDK 离线传输契约测试，未调用付费模型。
 
-启用真实模型前，应明确授权哪些聊天可被第三方处理。发送的是最近消息正文、方向、来源、类型、证据用本地记录编号、风格和相关记忆；账号/联系人标识、API token、内部 run_id 不作为模型上下文。正文自身仍可能含个人信息，最小化字段不等于匿名化。
+启用真实模型前，应明确授权哪些聊天可被第三方处理。发送的是最近消息正文、方向、来源、类型、证据用本地记录编号、风格、相关记忆及历史引用，后台还包含发言时间；账号/联系人标识、API token、内部 run_id 不作为模型上下文。正文自身仍可能含个人信息，最小化字段不等于匿名化。
 
 程序显式关闭图执行的 LangSmith tracing，不提供自动外部遥测。不要自行打开 SDK 调试日志记录聊天。

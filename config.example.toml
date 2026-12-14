@@ -18,6 +18,9 @@ max_job_attempts = 3
 max_reply_chars = 1200
 context_message_limit = 40
 max_context_chars = 32000
+# auto 会在本地模型和 semantic 依赖可用时混合检索。服务启动时不会自动下载。
+semantic_retrieval = "auto"
+semantic_model_dir = ".runtime/bge-small-zh-v1.5"
 
 [[accounts]]
 channel = "mock"
@@ -30,3 +33,8 @@ account_id = "demo-account"
 conversation_id = "demo-chat"
 mode = "auto"
 style = "自然、简短、认真倾听；不虚构经历或承诺。"
+# 从本人的手动发言学习。对方上文只用于判断回应场景。
+style_learning = true
+style_learning_after = 0
+# 可选的同一会话双人聊天文件。起点非 0 时跳过文件。格式见 examples/style_history.json。
+# style_history_file = ".runtime/my-chat.json"
