@@ -21,6 +21,7 @@ def create_legacy_schema(db_config, version):
             "002_relationship_memory.sql",
             "003_relationship_timeline.sql",
             "004_connector_state.sql",
+            "005_scheduling.sql",
         )[:version]:
             db.execute(files("bae_pilot.storage").joinpath(name).read_text())
         db.execute(
@@ -30,13 +31,13 @@ def create_legacy_schema(db_config, version):
             "INSERT INTO events(scope,event_id,payload_hash,payload,direction,text,status,received_at) VALUES('test','old','hash','{}','inbound','keep','handled',now())"
         )
 
-        if version == 4:
+        if version >= 4:
             db.execute(
                 "INSERT INTO connector_cursors VALUES ('wechat','account','bot','checkpoint')"
             )
 
 
-@pytest.mark.parametrize("version", [3, 4])
+@pytest.mark.parametrize("version", [3, 4, 5])
 async def test_upgrade_preserves_events_and_adds_new_tables(db_config, version):
     create_legacy_schema(db_config, version)
     settings = Settings(**db_config)
@@ -46,12 +47,17 @@ async def test_upgrade_preserves_events_and_adds_new_tables(db_config, version):
         store = await Store.open(settings, migrate=True)
         try:
             assert await store._all("SELECT * FROM channel_throttles") == []
-            assert await store._one("SELECT version FROM schema_version") == {"version": 5}
+            assert await store._one("SELECT version FROM schema_version") == {"version": 6}
             assert await store._all("SELECT text FROM events") == [{"text": "keep"}]
             assert await store._all("SELECT position FROM connector_cursors") == (
-                [{"position": "checkpoint"}] if version == 4 else []
+                [{"position": "checkpoint"}] if version >= 4 else []
             )
             assert await store._all("SELECT * FROM connector_replies") == []
+            indexes = await store._one(
+                "SELECT to_regclass('jobs_active') AS a, to_regclass('outbox_scope_sent') AS b, "
+                "to_regclass('events_scope_outbound') AS c"
+            )
+            assert all(indexes.values())
         finally:
             await store.close()
 

@@ -15,6 +15,8 @@ from bae_pilot.connectors.platform import Platform, Rejected, check_target
 # Websocket debug frames and ticket URLs contain credentials.
 _socket_logger = logging.Logger("baepilot.channel.socket", level=logging.CRITICAL)
 _socket_logger.addHandler(logging.NullHandler())
+logger = logging.getLogger(__name__)
+_DISCORD_FATAL_CODES = frozenset({4004, 4010, 4011, 4012, 4013, 4014})
 
 
 def socket(url, domain):
@@ -33,17 +35,35 @@ def socket(url, domain):
 class Discord(Platform):
     required = ("TOKEN",)
     transport = "gateway"
-    gateway = "wss://gateway.discord.gg"
-    session = None
-    sequence = None
+    default_gateway = "wss://gateway.discord.gg"
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.gateway = self.default_gateway
+        self.session = None
+        self.sequence = None
+
+    def _reset_session(self):
+        self.gateway = self.default_gateway
+        self.session = None
+        self.sequence = None
 
     async def read_events(self):
         try:
             async with socket(self.gateway + "/?v=10&encoding=json", "discord.gg") as ws:
                 await self._run(ws)
         except ConnectionClosed as exc:
-            if exc.rcvd and exc.rcvd.code in (4007, 4009):
-                self.session = self.sequence = None
+            code = exc.rcvd.code if exc.rcvd else None
+            if code in (4007, 4009):
+                self._reset_session()
+            elif code in _DISCORD_FATAL_CODES:
+                self._reset_session()
+                logger.error(
+                    "connector_auth_paused",
+                    extra={"channel": self.account.channel, "error_code": f"discord_{code}"},
+                )
+                await asyncio.sleep(300)
+                return
             raise
 
     async def _run(self, ws):
@@ -90,7 +110,7 @@ class Discord(Platform):
                 return
             elif op == 9:
                 if not frame.get("d"):
-                    self.session = self.sequence = None
+                    self._reset_session()
                 return
             elif op == 0:
                 data = frame["d"]
@@ -106,10 +126,11 @@ class Discord(Platform):
                     and not data["author"].get("bot")
                     and data["type"] in (0, 19)
                 ):
+                    has_media = bool(data.get("attachments") or data.get("sticker_items"))
                     await self.receive(
                         data["author"]["id"],
                         data["id"],
-                        data.get("content"),
+                        None if has_media else data.get("content"),
                         chat=data["channel_id"],
                         at=data.get("timestamp"),
                     )
@@ -157,13 +178,19 @@ class DingTalk(Platform):
                 if frame["type"] == "CALLBACK" and topic == self.topic:
                     if payload.get("robotCode"):
                         check_target(payload["robotCode"], self.account.self_id)
-                    if str(payload["conversationType"]) == "1" and payload.get("senderStaffId"):
-                        text = payload["text"]["content"] if payload["msgtype"] == "text" else None
+                    if str(payload.get("conversationType")) == "1" and payload.get("senderStaffId"):
+                        text = (
+                            payload["text"].get("content")
+                            if payload.get("msgtype") == "text"
+                            and isinstance(payload.get("text"), dict)
+                            else None
+                        )
+                        create_at = payload.get("createAt")
                         await self.receive(
                             payload["senderStaffId"],
-                            payload["msgId"],
+                            payload.get("msgId"),
                             text,
-                            at=payload["createAt"] / 1000,
+                            at=create_at / 1000 if isinstance(create_at, (int, float)) else None,
                         )
                 ack = {
                     "code": 200,

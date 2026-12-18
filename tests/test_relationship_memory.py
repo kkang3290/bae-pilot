@@ -45,7 +45,7 @@ async def test_upgrade_v1_is_explicit_atomic_and_preserves_snapshot(db_config):
     await database_command(settings, "init-db")
     store = await Store.open(settings)
     try:
-        assert await store._one("SELECT version FROM schema_version") == {"version": 5}
+        assert await store._one("SELECT version FROM schema_version") == {"version": 6}
         assert (await store.memories(message().key))[0]["content"] == "旧快照"
         assert await store.relationship_memories(message().key) == []
         assert (await store.memory_batch(message().key, 2, 40))[2] == []

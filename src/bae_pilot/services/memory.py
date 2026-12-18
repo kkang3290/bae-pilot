@@ -22,15 +22,29 @@ def _page(rows, new_ids, end, budget, *, continuing):
         by_id = {m["record_id"]: m for m in messages}
         selected = []
         size = context_chars({"messages": [], "new_message_ids": []})
-        for source in new_ids:
-            item = by_id[source]
-            added = context_chars(item) + len(str(source)) + (4 if selected else 0)
-            if selected and size + added > budget:
-                end = selected[-1]["record_id"]
+        if new_ids:
+            for source in new_ids:
+                item = by_id[source]
+                added = context_chars(item) + len(str(source)) + (4 if selected else 0)
+                if selected and size + added > budget:
+                    end = selected[-1]["record_id"]
+                    break
+                selected.append(item)
+                size += added
+            kept_new_ids = new_ids[: len(selected)]
+        else:
+            kept_new_ids = []
+        chosen_ids = {m["record_id"] for m in selected}
+        for item in reversed(messages):
+            if item["record_id"] in chosen_ids or item["record_id"] > end:
+                continue
+            added = context_chars(item) + (2 if chosen_ids else 0)
+            if chosen_ids and size + added > budget:
                 break
-            selected.append(item)
+            chosen_ids.add(item["record_id"])
             size += added
-        context = {"messages": selected, "new_message_ids": new_ids[: len(selected)]}
+        selected = [m for m in messages if m["record_id"] in chosen_ids]
+        context = {"messages": selected, "new_message_ids": kept_new_ids}
     return end, context
 
 

@@ -28,6 +28,10 @@ class Scheduler:
     def tasks(self):
         return tuple(task for lane in self._running.values() for task in lane.values())
 
+    @property
+    def worker_alive(self):
+        return self._worker is not None and not self._worker.done()
+
     def start(self):
         self._closing = False
         self._worker = asyncio.create_task(self._loop(), name="baepilot-worker")
@@ -48,7 +52,12 @@ class Scheduler:
                     del lane[scope]
                     if kind == "send":
                         del self._sending_channels[scope]
-                    task.result()
+                    if task.cancelled():
+                        continue
+                    exc = task.exception()
+                    if exc is not None:
+                        code = exc.code if isinstance(exc, AppError) else type(exc).__name__
+                        logger.error("worker_task_failed", extra={"kind": kind, "error_code": code})
 
     def _channel_slots(self):
         # A nonzero time interval permits one new claim per scheduling round.
@@ -110,9 +119,10 @@ class Scheduler:
                 await self.tick()
                 if self._next_due is not None:
                     delay = min(delay, max(0.001, self._next_due - self.runtime.clock()))
-            except AppError as exc:
-                logger.error("scheduler_failed", extra={"error_code": exc.code})
-                if self.runtime.store.db.closed:
+            except Exception as exc:
+                code = exc.code if isinstance(exc, AppError) else type(exc).__name__
+                logger.error("scheduler_failed", extra={"error_code": code})
+                if self.runtime.store is None or self.runtime.store.db.closed:
                     return
                 delay = 1.0
             with suppress(TimeoutError):

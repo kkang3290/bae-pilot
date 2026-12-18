@@ -17,8 +17,9 @@ class AnthropicProvider:
         self.sdk = anthropic
         self.settings = settings
         # Default SDK credential resolution supports environment or an explicit CLI profile.
+        # Outer job retry handles transient backoff; disable SDK retries so per-call timeout is exact.
         self.client = client or anthropic.AsyncAnthropic(
-            timeout=settings.model_timeout_s, max_retries=1
+            timeout=settings.model_timeout_s, max_retries=0
         )
 
     async def complete(self, role, context, schema):
@@ -35,7 +36,13 @@ class AnthropicProvider:
                     "effort": "medium",
                     "format": {"type": "json_schema", "schema": sdk.transform_schema(schema)},
                 },
-                system=system_prompt(role, context),
+                system=[
+                    {
+                        "type": "text",
+                        "text": system_prompt(role, context),
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ],
                 messages=[
                     {
                         "role": "user",

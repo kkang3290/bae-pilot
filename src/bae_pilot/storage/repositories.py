@@ -3,7 +3,7 @@
 import asyncio
 import logging
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from copy import deepcopy
 from datetime import UTC, datetime
 
@@ -50,6 +50,7 @@ class Store(Queries):
     @classmethod
     async def open(cls, settings, *, migrate=False):
         connection = None
+        store = None
         try:
             connection = await psycopg.AsyncConnection.connect(
                 settings.database_url.get_secret_value(),
@@ -73,8 +74,12 @@ class Store(Queries):
             await store._readers.open()
             return store
         except BaseException as exc:
+            if store is not None:
+                with suppress(Exception):
+                    await store._readers.close()
             if connection is not None:
-                await connection.close()
+                with suppress(Exception):
+                    await connection.close()
             if isinstance(exc, psycopg.Error):
                 raise AppError("database_unavailable", 503) from None
             raise
@@ -552,7 +557,7 @@ class Store(Queries):
                 snapshot.update(await self._recent_memory(self, key.scope))
                 query = "\n".join(item["payload"]["text"] for item in reversed(queued))
                 snapshot["relationship_memories"] = await relationships.recall(
-                    self, key.scope, query, {}
+                    self, key.scope, query, {}, timezone=self._settings.timezone
                 )
             return {
                 **snapshot,
@@ -781,6 +786,27 @@ class Store(Queries):
                 raise
             await self._audit(scope, "memory_queue_full", now)
 
+    async def schedule_memory_sync(self, key, now, capacity):
+        async with self.transaction():
+            row = await self._one(
+                "SELECT memory_version FROM conversations WHERE scope=%s FOR UPDATE",
+                (key.scope,),
+            )
+            if not row:
+                raise AppError("conversation_not_found", 404)
+            latest = await self._one(
+                "SELECT MAX(record_id) AS last FROM events WHERE scope=%s",
+                (key.scope,),
+            )
+            target = latest["last"] or 0
+            if target <= row["memory_version"]:
+                return {"scheduled": False, "target_version": row["memory_version"]}
+            await self._enqueue(
+                "memory", key.scope, now, {"source_version": target}, capacity=capacity
+            )
+            await self._audit(key.scope, "memory_sync_scheduled", now, target_version=target)
+            return {"scheduled": True, "target_version": target}
+
     async def memories(self, key):
         return (await self.recent_memory(key))["memories"]
 
@@ -793,7 +819,12 @@ class Store(Queries):
     async def relationship_timeline(self, key, *, topic=None, limit=50, before=None):
         async with self.read() as reader:
             return await relationships.timeline(
-                reader, key.scope, topic=topic, limit=limit, before=before
+                reader,
+                key.scope,
+                topic=topic,
+                limit=limit,
+                before=before,
+                timezone=self._settings.timezone,
             )
 
     async def relationship_profile(self, key):
@@ -869,7 +900,9 @@ class Store(Queries):
 
     async def recall(self, key, text, *, scores=None):
         async with self.read() as reader:
-            return await relationships.recall(reader, key.scope, text, scores or {})
+            return await relationships.recall(
+                reader, key.scope, text, scores or {}, timezone=self._settings.timezone
+            )
 
     async def edit_relationship_memory(self, key, change, expected_id, now):
         async with self.transaction():

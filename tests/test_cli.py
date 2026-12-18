@@ -76,7 +76,7 @@ def test_database_initialization_and_status(db_config, monkeypatch, capsys):
             sql.SQL("SELECT version FROM {}.schema_version").format(
                 sql.Identifier(db_config["database_schema"])
             )
-        ).fetchone() == (5,)
+        ).fetchone() == (6,)
 
 
 def test_database_failure_does_not_print_credentials(monkeypatch, capsys):
@@ -107,5 +107,7 @@ def test_config_validation_error_does_not_print_secret_values(tmp_path, capsys):
     config.write_text('provider="invalid"\napi_token="private-token-do-not-print"\n')
     assert main(["--config", str(config), "init-db"]) == 2
     error = capsys.readouterr().err
-    assert "validation_error" in error
+    parsed = json.loads(error)
+    assert parsed["error"]["code"] == "validation_error"
+    assert any(item["field"] == "provider" for item in parsed["error"]["details"])
     assert "private-token" not in error

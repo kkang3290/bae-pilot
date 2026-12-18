@@ -170,7 +170,7 @@ def learn(rows, history=()):
         overlap[sample.fingerprint] += 1
     # Repeated short replies within one source are meaningful. Subtract
     # overlapping copies only when combining the export and the local log.
-    remaining = WINDOW - len(rows)
+    remaining = max(0, WINDOW - sum(map(len, grouped.values())))
     for sample in history:
         if remaining <= 0:
             break
@@ -210,7 +210,11 @@ def for_reply(learned, messages, profile, style):
             result.pop("ending")
         for key in ("openings", "phrasing", "particles"):
             if key in result:
-                result[key] = [v for v in result[key] if not _PLAYFUL.search(v) and "哈" not in v]
+                filtered = [v for v in result[key] if not _PLAYFUL.search(v) and "哈" not in v]
+                if filtered:
+                    result[key] = filtered
+                else:
+                    result.pop(key)
     if "emoji" in prefs or re.search("表情|emoji", text + style, re.I):
         result.pop("emojis", None)
     if "length" in prefs or re.search("短一点|详细|长一点|展开说", text):

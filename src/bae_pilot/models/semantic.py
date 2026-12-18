@@ -2,15 +2,18 @@
 
 import hashlib
 import logging
+import os
 import tempfile
 import urllib.request
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from bae_pilot.domain import AppError
 
 logger = logging.getLogger(__name__)
 
-_BASE = "https://huggingface.co/Xenova/bge-small-zh-v1.5/resolve/75c43b069aac4d136ba6bc1122f995fedcfd2781/"
+_DEFAULT_ENDPOINT = "https://huggingface.co"
+_REPO_PATH = "/Xenova/bge-small-zh-v1.5/resolve/75c43b069aac4d136ba6bc1122f995fedcfd2781/"
 _FILES = {
     "tokenizer.json": (
         "tokenizer.json",
@@ -23,6 +26,16 @@ _FILES = {
         "15b717c382bcb518ba457b93ea6850ede7f4f1cd8937454aa06972366cd19bcc",
     ),
 }
+
+
+def _base_url() -> str:
+    endpoint = (
+        os.environ.get("BAEPILOT_HF_ENDPOINT") or os.environ.get("HF_ENDPOINT") or _DEFAULT_ENDPOINT
+    ).rstrip("/")
+    parsed = urlsplit(endpoint)
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise AppError("invalid_semantic_endpoint", 400)
+    return endpoint + _REPO_PATH
 
 
 def _verified(name, stream):
@@ -42,7 +55,7 @@ def install(directory: Path):
                 with destination.open("rb") as stream:
                     _verified(name, stream)
                 continue
-            with urllib.request.urlopen(_BASE + url_path, timeout=60) as stream:
+            with urllib.request.urlopen(_base_url() + url_path, timeout=60) as stream:
                 (Path(staging) / name).write_bytes(_verified(name, stream))
         for file in Path(staging).iterdir():
             file.replace(directory / file.name)

@@ -42,19 +42,21 @@ def page_response(rows, limit, cursor_field):
     }
 
 
+MAX_BIGINT = 2**63 - 1
 ConversationPath = Annotated[ConversationKey, Depends()]
 PageSize = Annotated[int, Query(ge=1, le=100)]
-MemoryCursor = Annotated[int | None, Query(ge=1, le=2**63 - 1)]
+PositiveId = Annotated[int, Path(ge=1, le=MAX_BIGINT)]
+MemoryCursor = Annotated[int | None, Query(ge=1, le=MAX_BIGINT)]
 
 
 class ModeChange(Contract):
     mode: Mode
-    expected_revision: int = Field(ge=0)
+    expected_revision: int = Field(ge=0, le=MAX_BIGINT)
 
 
 class ControlChange(Contract):
     mode: Literal["auto", "paused", "stopped"]
-    expected_revision: int = Field(ge=0)
+    expected_revision: int = Field(ge=0, le=MAX_BIGINT)
     channel: Identifier | None = None
     account_id: Identifier | None = None
 
@@ -64,7 +66,7 @@ class Reconciliation(Contract):
 
 
 class RelationshipEdit(Contract):
-    expected_memory_id: int | None = Field(gt=0, le=2**63 - 1)
+    expected_memory_id: int | None = Field(gt=0, le=MAX_BIGINT)
     change: RelationshipChange
 
 
@@ -154,22 +156,28 @@ def create_app(settings, *, start_worker=True, connector_transport=None):
         openapi_url=None,
     )
     app.add_middleware(RequestBoundary)
-    attempts = deque()
+    failed_attempts = deque()
+    valid_attempts = deque()
 
     async def authenticate(authorization: Annotated[str | None, Header()] = None):
         now = time.monotonic()
-        while attempts and attempts[0] <= now - 60:
-            attempts.popleft()
-        if len(attempts) >= 120:
+        while failed_attempts and failed_attempts[0] <= now - 60:
+            failed_attempts.popleft()
+        while valid_attempts and valid_attempts[0] <= now - 60:
+            valid_attempts.popleft()
+        if len(failed_attempts) >= 120:
             raise AppError("rate_limited", 429)
-        attempts.append(now)
         supplied = (
             authorization.removeprefix("Bearer ")
             if authorization and authorization.startswith("Bearer ")
             else ""
         )
         if not hmac.compare_digest(supplied.encode("utf-8"), token.encode("utf-8")):
+            failed_attempts.append(now)
             raise AppError("unauthorized", 401)
+        if len(valid_attempts) >= 600:
+            raise AppError("rate_limited", 429)
+        valid_attempts.append(now)
 
     @app.exception_handler(AppError)
     async def app_error(request: Request, exc: AppError):
@@ -196,8 +204,15 @@ def create_app(settings, *, start_worker=True, connector_transport=None):
         )
 
     @app.get("/healthz")
-    async def health():
-        return {"status": "ok", "mode": "local", "provider": settings.provider}
+    async def health(request: Request):
+        runtime = getattr(request.app.state, "runtime", None)
+        healthy = runtime is not None and runtime.is_healthy()
+        body = {
+            "status": "ok" if healthy else "unhealthy",
+            "mode": "local",
+            "provider": settings.provider,
+        }
+        return JSONResponse(body, status_code=200 if healthy else 503)
 
     # Only publish these platform-authenticated paths through the HTTPS proxy.
     @app.get("/webhooks/v1/{channel}/{account_id}")
@@ -226,6 +241,12 @@ def create_app(settings, *, start_worker=True, connector_transport=None):
         runtime = request.app.state.runtime
         data = await runtime.store.status()
         data["memory_retrieval"] = "hybrid" if runtime.semantic else "lexical"
+        data["db_connected"] = not runtime.store.db.closed
+        data["worker"] = (
+            "running"
+            if runtime.scheduler.worker_alive
+            else ("disabled" if not runtime.worker_enabled else "stopped")
+        )
         return {"data": data}
 
     @api.post("/mock/events")
@@ -238,7 +259,7 @@ def create_app(settings, *, start_worker=True, connector_transport=None):
         )
 
     @api.get("/events/{record_id}")
-    async def get_event(record_id: Annotated[int, Path(ge=1)], request: Request):
+    async def get_event(record_id: PositiveId, request: Request):
         return {"data": await request.app.state.runtime.store.event(record_id)}
 
     base = "/channels/{channel}/accounts/{account_id}/conversations/{conversation_id}"
@@ -264,7 +285,7 @@ def create_app(settings, *, start_worker=True, connector_transport=None):
         key: ConversationPath,
         request: Request,
         limit: PageSize = 50,
-        before: Annotated[int | None, Query(ge=1)] = None,
+        before: MemoryCursor = None,
     ):
         rows = await request.app.state.runtime.store.messages(key, limit + 1, before)
         return page_response(rows, limit, "record_id")
@@ -274,7 +295,7 @@ def create_app(settings, *, start_worker=True, connector_transport=None):
         key: ConversationPath,
         request: Request,
         limit: PageSize = 50,
-        before: Annotated[int | None, Query(ge=1)] = None,
+        before: MemoryCursor = None,
     ):
         rows = await request.app.state.runtime.store.outbox(key, limit + 1, before)
         return page_response(rows, limit, "cursor")
@@ -282,6 +303,10 @@ def create_app(settings, *, start_worker=True, connector_transport=None):
     @api.get(base + "/memories")
     async def memories(key: ConversationPath, request: Request):
         return {"data": await request.app.state.runtime.store.memories(key)}
+
+    @api.post(base + "/memory-sync")
+    async def sync_memory(key: ConversationPath, request: Request):
+        return {"data": await request.app.state.runtime.sync_memory(key)}
 
     @api.get(base + "/runs")
     async def runs(key: ConversationPath, request: Request):

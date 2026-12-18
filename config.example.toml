@@ -7,9 +7,10 @@ provider = "fake"
 planning_mode = "auto"
 model = "claude-opus-5-5"
 model_timeout_s = 30
-model_max_tokens = 2000
+model_max_tokens = 4096
 model_max_calls = 8
 refusal_fallback = true
+timezone = "Asia/Shanghai"
 
 debounce_s = 0.5
 max_wait_s = 2.0

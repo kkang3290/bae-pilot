@@ -5,6 +5,7 @@ import tomllib
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 
@@ -47,9 +48,10 @@ class Settings(Contract):
     planning_mode: Literal["auto", "combined", "separate"] = "auto"
     model: str = "claude-opus-5-5"
     model_timeout_s: float = Field(default=30, gt=0, le=300)
-    model_max_tokens: int = Field(default=2000, ge=256, le=16000)
+    model_max_tokens: int = Field(default=4096, ge=256, le=16000)
     model_max_calls: int = Field(default=8, ge=1, le=12)
     refusal_fallback: bool = True
+    timezone: str = Field(default="Asia/Shanghai", min_length=1, max_length=64)
     api_token: SecretStr | None = Field(default=None, repr=False)
     debounce_s: float = Field(default=0.5, ge=0, le=30)
     max_wait_s: float = Field(default=2, ge=0, le=60)
@@ -83,6 +85,15 @@ class Settings(Contract):
     def application_schema(cls, value):
         if value in ("public", "information_schema") or value.startswith("pg_"):
             raise ValueError("a dedicated application schema is required")
+        return value
+
+    @field_validator("timezone")
+    @classmethod
+    def valid_timezone(cls, value):
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError("invalid IANA timezone") from exc
         return value
 
     @model_validator(mode="after")

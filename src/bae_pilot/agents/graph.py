@@ -18,7 +18,13 @@ from bae_pilot.domain import AppError
 from bae_pilot.models.base import complete_role
 from bae_pilot.models.context import prepare_context
 
-_GREETING = re.compile(r"(?:你好|嗨|早安|晚安|谢谢)[！!。]?|在吗[？?]?")
+_GREETING = re.compile(
+    r"(?:你好|您好|嗨|哈喽|早安|早上好|晚安|晚上好|谢谢|感谢)[！!。~～]?|(?:在吗|在不在)[？?]?|"
+    r"(?:hi|hello|hey|thanks|good morning|good night)[!.,?]?",
+    re.IGNORECASE,
+)
+_CHANNEL_MAX_CHARS = {"instagram": 1000}
+_CHANNEL_MAX_BYTES = {"wecom": 2048}
 
 
 def _current_turn(context):
@@ -137,12 +143,25 @@ class ConversationGraph:
             return "validate"
         if talk["requires_deep"]:
             return "validate" if state["deep"] else self.first_step
-        if not self._valid_length(talk["reply"]):
+        if not self._valid_length(talk["reply"], state["context"].get("channel")):
             return "validate"
         return "review" if state["deep"] else "validate"
 
-    def _valid_length(self, reply):
-        return 0 < len(reply.strip()) <= self.settings.max_reply_chars
+    def _valid_length(self, reply, channel=None):
+        text = reply.strip()
+        if not text:
+            return False
+        char_limit = self.settings.max_reply_chars
+        if channel in _CHANNEL_MAX_CHARS:
+            char_limit = min(char_limit, _CHANNEL_MAX_CHARS[channel])
+        if len(text) > char_limit:
+            return False
+        if (
+            channel in _CHANNEL_MAX_BYTES
+            and len(text.encode("utf-8")) > _CHANNEL_MAX_BYTES[channel]
+        ):
+            return False
+        return True
 
     async def _validate(self, state):
         talk = state.get("talk", {})
@@ -151,7 +170,7 @@ class ConversationGraph:
         if state.get("understanding", {}).get("needs_handoff") or talk.get("requires_deep"):
             status, reason = "handoff", "needs_human_context"
         reply = talk.get("reply", "").strip()
-        if status == "reply" and not self._valid_length(reply):
+        if status == "reply" and not self._valid_length(reply, state["context"].get("channel")):
             status, reason = "handoff", "invalid_reply_length"
         # A revise verdict applies to the previous draft. A rewrite can choose
         # silence, but any deep-path reply still needs its own passing review.

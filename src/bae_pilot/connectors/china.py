@@ -11,7 +11,14 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.padding import PKCS7
 from starlette.responses import JSONResponse, PlainTextResponse
 
-from bae_pilot.connectors.platform import Platform, Rejected, check_target, fresh, verify
+from bae_pilot.connectors.platform import (
+    Platform,
+    Rejected,
+    TokenExpired,
+    check_target,
+    fresh,
+    verify,
+)
 from bae_pilot.domain import AppError
 
 
@@ -51,10 +58,11 @@ class QQ(Platform):
         if payload["op"] == 0 and payload.get("t") == "C2C_MESSAGE_CREATE":
             msg = payload["d"]
             if not msg["author"].get("bot"):
+                has_media = bool(msg.get("attachments"))
                 await self.receive(
                     msg["author"]["user_openid"],
                     msg["id"],
-                    msg.get("content"),
+                    None if has_media else msg.get("content"),
                     at=msg.get("timestamp"),
                     reply_context=msg["id"].encode(),
                 )
@@ -149,6 +157,8 @@ class Feishu(Platform):
                 "content": json.dumps({"text": intent.text}, ensure_ascii=False),
             },
         )
+        if data["code"] in (99991663, 99991664, 99991668):
+            raise TokenExpired
         if data["code"] != 0:
             raise Rejected
         return data["data"]["message_id"]
@@ -232,6 +242,8 @@ class WeCom(Platform):
                 "text": {"content": intent.text},
             },
         )
+        if data["errcode"] in (40014, 41001, 42001):
+            raise TokenExpired
         if data["errcode"] or data.get("invaliduser") or data.get("unlicenseduser"):
             raise Rejected
         return data["msgid"]

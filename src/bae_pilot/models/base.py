@@ -40,5 +40,7 @@ async def complete_role(
         if isinstance(result, BaseModel):
             result = result.model_dump()
         return schema.model_validate(result)
+    except TimeoutError as exc:
+        raise AppError("model_timeout", 503) from exc
     except ValidationError as exc:
         raise AppError("invalid_model_output", 502) from exc

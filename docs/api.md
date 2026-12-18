@@ -54,6 +54,7 @@ OpenAPI：`GET /api/v1/openapi.json`，同样需要 token。没有公开 Swagger
 | GET | `C/messages` | 最近消息，游标向过去翻页 |
 | GET | `C/outbox` | 生成后的投递状态，游标向过去翻页 |
 | GET | `C/memories` | 近期快照及 kind/证据/版本 |
+| POST | `C/memory-sync` | 显式按当前最新事件调度一次后台记忆同步（如人工接管后补齐） |
 | GET | `C/relationship-memories` | 长期记录的当前版本，传 history=true 可含历次变更，按 memory_id 翻页 |
 | GET | `C/relationship-profile` | [动态关系画像](relationship-profile.md)，包含带来源的有效沟通偏好和双方近期表达统计 |
 | GET | `C/writing-style` | 白名单会话的[语言风格学习](writing-style.md)状态、样本数、最近来源编号、措辞统计和 `response_patterns` 分场景回应习惯 |

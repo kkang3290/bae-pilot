@@ -53,7 +53,9 @@ def main(argv=None):
                 import uvicorn
 
                 from bae_pilot.app import create_app
+                from bae_pilot.logging import configure_logging
 
+                configure_logging()
                 uvicorn.run(
                     create_app(settings),
                     host=args.host,
@@ -64,7 +66,14 @@ def main(argv=None):
             else:
                 emit(asyncio.run(database_command(settings, args.command)))
         return 0
-    except (ValidationError, tomllib.TOMLDecodeError):
+    except ValidationError as exc:
+        details = [
+            {"field": ".".join(str(x) for x in item["loc"]), "code": item["type"]}
+            for item in exc.errors()[:20]
+        ]
+        emit({"error": {"code": "validation_error", "details": details}}, stream=sys.stderr)
+        return 2
+    except tomllib.TOMLDecodeError:
         emit({"error": {"code": "validation_error"}}, stream=sys.stderr)
         return 2
     except AppError as exc:

@@ -21,7 +21,7 @@ BaePilot 仅使用 PostgreSQL，驱动为 Psycopg 3 的异步连接；数据库�
 | `connector_cursors` | 每个微信 iLink 账号已处理批次的轮询游标 |
 | `connector_replies` | 每个会话最近入队消息的 QQ 回复 ID 或用 iLink 令牌派生密钥加密的微信回复上下文，仅对应发送任务可以读取 |
 | `channel_throttles` | 各平台可再次认领发送的最早时间，重启后沿用 |
-| `schema_version` | 存储布局版本，当前为 5 |
+| `schema_version` | 存储布局版本，当前为 6 |
 
 消息 payload、角色结果、任务 payload 和审计 details 使用 `JSONB`；来源 ID 为 `BIGINT[]`；数据库时间使用 `TIMESTAMPTZ`。仓储在边界转换到现有应用/API 的 Unix 秒数，因此限流、TTL 和可控测试时钟保持原有语义。Identity 序号允许因回滚出现空洞，不应把它当连续计数。
 

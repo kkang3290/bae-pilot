@@ -31,16 +31,23 @@ def temporary(text):
     )
 
 
+_NEGATION_PREFIX = re.compile(
+    r"(?:不|别|勿|禁止|拒绝|避免|讨厌)(?:想|希望|要|喜欢|需要|用|再|让|你|我|急着|直接|继续|被){0,6}$"
+)
+
+
 def clipped_negation(text, quote):
     # A literal substring such as “给我建议” can mean the opposite once the
-    # speaker's “不希望你” is dropped. Check the surrounding clause locally.
-    prefix = text.partition(quote)[0].rstrip()
-    return bool(
-        re.search(
-            r"(?:不|别|勿|禁止|拒绝|避免|讨厌)(?:想|希望|要|喜欢|需要|用|再|让|你|我|急着|直接|继续|被){0,6}$",
-            prefix,
-        )
-    )
+    # speaker's “不希望你” is dropped. Check each occurrence locally so a
+    # contrast like “以前不喜欢用表情，现在喜欢用表情” still finds the positive clause.
+    found = False
+    start = 0
+    while (idx := text.find(quote, start)) != -1:
+        found = True
+        if not _NEGATION_PREFIX.search(text[:idx].rstrip()):
+            return False
+        start = idx + 1
+    return found
 
 
 _REQUEST = re.compile(
@@ -112,8 +119,8 @@ def for_turn(profile, messages, memories):
         elif recalling and (
             m.get("earlier")
             or m.get("semantic_match")
-            or m["topic"] in text
-            or (kind == "boundary" and m["topic"][len(BOUNDARY) :] in text)
+            or m["topic"] in current
+            or (kind == "boundary" and m["topic"][len(BOUNDARY) :] in current)
         ):
             retained.append(m)
             evidence_ids.add(m["memory_id"])
@@ -136,7 +143,9 @@ def for_turn(profile, messages, memories):
             return not re.search("表情|emoji", text, re.I)
         if kind == "address":
             return not re.search("叫我|喊我|称呼我", text)
-        return not re.search("语气|温柔点|直接点", text)
+        if kind == "tone":
+            return not re.search("语气|温柔点|直接点", text)
+        return True
 
     priority = {"boundary": 0, "address": 1, "conflict": 2, "comfort": 2}
     selected = sorted(

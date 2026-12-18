@@ -75,10 +75,11 @@ class Slack(Platform):
             and not msg.get("bot_id")
             and not msg.get("subtype")
         ):
+            has_media = bool(msg.get("files") or msg.get("attachments"))
             await self.receive(
                 msg["user"],
                 data["event_id"],
-                msg.get("text"),
+                None if has_media else msg.get("text"),
                 chat=msg["channel"],
                 at=float(msg["ts"]),
             )
@@ -179,13 +180,15 @@ class Meta(Platform):
                     if (
                         not msg
                         or msg.get("is_echo")
+                        or msg.get("is_deleted")
                         or event["recipient"]["id"] != self.account.self_id
                     ):
                         continue
+                    has_media = bool(msg.get("attachments"))
                     await self.receive(
                         event["sender"]["id"],
                         msg["mid"],
-                        msg.get("text"),
+                        None if has_media else msg.get("text"),
                         at=event["timestamp"] / 1000,
                     )
 

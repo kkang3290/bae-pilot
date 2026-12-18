@@ -28,6 +28,7 @@ class Runtime:
     def __init__(self, settings, *, provider=None, clock=time.time, connector_transport=None):
         self.settings = settings
         self.provider = provider
+        self._owns_provider = provider is None
         self.clock = clock
         self.store = None
         self.connectors: dict[str, Connector] = {}
@@ -35,11 +36,23 @@ class Runtime:
         self.control_gate = asyncio.Lock()
         self.wake = asyncio.Event()
         self.scheduler = Scheduler(self)
+        self._worker_enabled = False
         self._generations: dict[str, asyncio.Task] = {}
         self.ingestion = IngestionService(self)
         self.dispatch = DispatchService(self)
         self.memory = MemoryService(self)
         self.semantic = None
+
+    @property
+    def worker_enabled(self) -> bool:
+        return self._worker_enabled
+
+    def is_healthy(self) -> bool:
+        return (
+            self.store is not None
+            and not self.store.db.closed
+            and (not self._worker_enabled or self.scheduler.worker_alive)
+        )
 
     async def start(self, *, worker=True):
         if self.store is not None:
@@ -64,16 +77,25 @@ class Runtime:
                     self.provider = AnthropicProvider(self.settings)
             self.graph = ConversationGraph(self.provider, self.settings)
             self.connectors["mock"] = MockConnector(self.store, self.clock)
+            self._worker_enabled = worker
             if worker:
                 self.platforms.start()
                 self.scheduler.start()
         except BaseException:
+            self._worker_enabled = False
             await self.platforms.close()
+            if self.semantic is not None:
+                await self.semantic.close()
+                self.semantic = None
+            if self._owns_provider and self.provider is not None:
+                await self.provider.close()
+                self.provider = None
             await self.store.close()
             self.store = None
             raise
 
     async def close(self):
+        self._worker_enabled = False
         await self.platforms.stop()
         await self.scheduler.close()
         await self.platforms.close()
@@ -82,6 +104,8 @@ class Runtime:
             self.semantic = None
         if self.provider is not None:
             await self.provider.close()
+            if self._owns_provider:
+                self.provider = None
         if self.store:
             await self.store.close()
             self.store = None
@@ -144,6 +168,16 @@ class Runtime:
             raise AppError("conversation_not_authorized", 403)
         return await self.store.writing_style(key)
 
+    async def sync_memory(self, key):
+        if self.settings.rule_for(key) is None:
+            raise AppError("conversation_not_authorized", 403)
+        result = await self.store.schedule_memory_sync(
+            key, self.clock(), self.settings.max_pending_jobs
+        )
+        if result["scheduled"]:
+            self.wake.set()
+        return result
+
     async def _context_inputs(self, key, query):
         # Parallel readers have individual MVCC snapshots. A correction or
         # background commit during retrieval invalidates the combined view.
@@ -163,6 +197,7 @@ class Runtime:
         raise AppError("context_changed", 503)
 
     async def _run_turn(self, key, context):
+        context["channel"] = key.channel
         if not context.get("context_overflow"):
             queued = set(context["queued_event_ids"])
             messages = [m["text"] for m in context["messages"] if m["record_id"] in queued]

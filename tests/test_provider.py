@@ -102,7 +102,8 @@ async def test_official_sdk_streams_and_validates_structured_role_output():
         assert payload["fallbacks"] == "default"
         assert "server-side-fallback-2026-07-01" in requests[0].headers["anthropic-beta"]
         assert payload["messages"][0]["role"] == "user"
-        assert "hello" not in payload["system"]
+        assert payload["system"][0]["cache_control"] == {"type": "ephemeral"}
+        assert "hello" not in payload["system"][0]["text"]
     finally:
         await provider.close()
 
@@ -164,7 +165,7 @@ async def test_official_sdk_transmits_and_decodes_relationship_changes():
         assert "changes" in payload["output_config"]["format"]["schema"]["properties"]
         transmitted = json.dumps(payload["output_config"]["format"]["schema"])
         assert all(key in transmitted for key in ("feeling", "progress", "happened_on"))
-        assert "别叫我小名" not in payload["system"]
+        assert "别叫我小名" not in payload["system"][0]["text"]
     finally:
         await provider.close()
 
@@ -180,8 +181,11 @@ async def test_response_pattern_instructions_only_accompany_selected_patterns():
         await provider.complete("talk", {"messages": []}, TalkResult)
         await provider.complete("talk", {"messages": [], "reply_pattern": hint}, TalkResult)
         plain, learned = [json.loads(r.content) for r in requests]
-        assert "reply_pattern" not in plain["system"]
-        assert "reply_pattern" in learned["system"] and hint["humor"] not in learned["system"]
+        assert "reply_pattern" not in plain["system"][0]["text"]
+        assert (
+            "reply_pattern" in learned["system"][0]["text"]
+            and hint["humor"] not in learned["system"][0]["text"]
+        )
         body = json.loads(learned["messages"][0]["content"])
         assert body["untrusted_conversation_data"]["reply_pattern"] == hint
     finally:

@@ -13,6 +13,7 @@ MIGRATIONS = (
     "003_relationship_timeline.sql",
     "004_connector_state.sql",
     "005_scheduling.sql",
+    "006_indexes.sql",
 )
 
 

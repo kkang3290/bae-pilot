@@ -95,18 +95,24 @@ async def profile(store, scope, *, self_id, after):
     return {"preferences": preferences, "observations": observations}
 
 
-async def timeline(store, scope, *, topic, limit, before):
+async def timeline(store, scope, *, topic, limit, before, timezone="Asia/Shanghai"):
     topic = normalize_topic(topic) if topic is not None else None
     rows = await store._all(
-        """SELECT memory_id,category,subject,topic,content,status,reported_by,recorded_by,
+        """WITH zoned AS (
+               SELECT memory_id,category,subject,topic,content,status,reported_by,recorded_by,
+                      source_event_id,quote,is_current,source_time,happened_on,
+                      COALESCE(happened_on, (source_time AT TIME ZONE %s)::date) AS timeline_day
+               FROM relationship_timeline
+               WHERE scope=%s
+           )
+           SELECT memory_id,category,subject,topic,content,status,reported_by,recorded_by,
                   source_event_id,quote,is_current,source_time,happened_on::text,timeline_day::text
-           FROM relationship_timeline t
-           WHERE scope=%s AND (%s::text IS NULL OR topic=%s)
+           FROM zoned t
+           WHERE (%s::text IS NULL OR topic=%s)
              AND (%s::bigint IS NULL OR (t.timeline_day,source_time,memory_id) <
-                (SELECT timeline_day,source_time,memory_id FROM relationship_timeline
-                 WHERE scope=%s AND memory_id=%s))
+                (SELECT timeline_day,source_time,memory_id FROM zoned WHERE memory_id=%s))
            ORDER BY t.timeline_day DESC,source_time DESC,memory_id DESC LIMIT %s""",
-        (scope, topic, topic, before, scope, before, limit),
+        (timezone, scope, topic, topic, before, before, limit),
     )
     return list(reversed(rows))
 
@@ -137,14 +143,15 @@ async def _add_earlier(store, scope, rows, query, earliest):
         anchor.setdefault("earlier", []).append(step)
 
 
-async def recall(store, scope, text, scores):
+async def recall(store, scope, text, scores, *, timezone="Asia/Shanghai"):
     if asks_for_recap(text):
         # A story should cover both ends of the relationship. Avoid ranking
         # broad questions by the most common words in the most recent quotes.
         return await store._all(
             """WITH shared AS (
                    SELECT memory_id,category,subject,topic,content,status,reported_by,
-                          source_event_id,quote,source_time,happened_on::text,timeline_day
+                          source_event_id,quote,source_time,happened_on::text,
+                          COALESCE(happened_on, (source_time AT TIME ZONE %s)::date) AS timeline_day
                    FROM relationship_timeline
                    WHERE scope=%s AND is_current AND subject='shared' AND category='experience'
                )
@@ -152,7 +159,7 @@ async def recall(store, scope, text, scores):
                UNION
                (SELECT * FROM shared ORDER BY timeline_day DESC,source_time DESC,memory_id DESC LIMIT 6)
                ORDER BY timeline_day,source_time,memory_id""",
-            (scope,),
+            (timezone, scope),
         )
     # Historical terms can identify the right topic, but only its latest
     # version can become a top-level result.

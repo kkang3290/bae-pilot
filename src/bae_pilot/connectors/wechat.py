@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import hashlib
+import logging
 import secrets
 
 from cryptography.exceptions import InvalidTag
@@ -11,10 +12,13 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from bae_pilot import __version__
 from bae_pilot.connectors.platform import Platform, Rejected
 
+logger = logging.getLogger(__name__)
+
 
 class WeChatConnector(Platform):
     required = ("TOKEN",)
     transport = "long_poll"
+    poll_interval = 0.0
 
     def __init__(self, *args):
         super().__init__(*args)
@@ -47,6 +51,10 @@ class WeChatConnector(Platform):
             "getupdates", get_updates_buf=await store.connector_cursor(self.account)
         )
         if -14 in (page.get("ret"), page.get("errcode")):
+            logger.warning(
+                "connector_auth_paused",
+                extra={"channel": self.account.channel, "error_code": "session_expired"},
+            )
             await asyncio.sleep(3600)
             return
         if page.get("ret") or page.get("errcode"):
@@ -62,16 +70,31 @@ class WeChatConnector(Platform):
             ):
                 continue
             items = msg.get("item_list", [])
-            parts = [item["text_item"]["text"] for item in items if item.get("type") == 1]
+            parts = [
+                item["text_item"]["text"]
+                for item in items
+                if isinstance(item, dict)
+                and item.get("type") == 1
+                and isinstance(item.get("text_item"), dict)
+                and isinstance(item["text_item"].get("text"), str)
+            ]
             token = msg.get("context_token")
             nonce = secrets.token_bytes(12)
             context = (
                 nonce + self.cipher.encrypt(nonce, token.encode(), peer.encode()) if token else None
             )
+            source = next(
+                (
+                    value
+                    for value in (msg.get("message_id"), msg.get("client_id"), msg.get("seq"))
+                    if value is not None and value != ""
+                ),
+                None,
+            )
             await self.receive(
                 peer,
-                msg.get("message_id") or msg.get("client_id") or msg.get("seq"),
-                "\n".join(parts) if len(parts) == len(items) and token else None,
+                source,
+                "\n".join(parts) if items and len(parts) == len(items) and token else None,
                 at=msg["create_time_ms"] / 1000 if msg.get("create_time_ms") else None,
                 reply_context=context,
             )

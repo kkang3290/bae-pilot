@@ -85,7 +85,7 @@ src/bae_pilot/
   storage/                   # SQL schema、短事务仓储
 ```
 
-PostgreSQL 当前使用 `schema_version=5`。[迁移执行器](../src/bae_pilot/storage/migrations.py)按 `MIGRATIONS` 的顺序在同一事务中运行缺失的 SQL 文件。每执行一个脚本都核对版本号，未推进到指定版本就回滚整次升级。新增迁移请将 SQL 文件放在 `src/bae_pilot/storage/` 并追加到清单末尾。已有 v1 至 v4 库需显式 init-db，未知版本或无版本信息的非空 schema 拒绝打开。新增迁移时测试旧数据保留、失败回滚、重复运行及 wheel 内 SQL 文件。
+PostgreSQL 当前使用 `schema_version=6`。[迁移执行器](../src/bae_pilot/storage/migrations.py)按 `MIGRATIONS` 的顺序在同一事务中运行缺失的 SQL 文件。每执行一个脚本都核对版本号，未推进到指定版本就回滚整次升级。新增迁移请将 SQL 文件放在 `src/bae_pilot/storage/` 并追加到清单末尾。已有 v1 至 v5 库需显式 init-db，未知版本或无版本信息的非空 schema 拒绝打开。新增迁移时测试旧数据保留、失败回滚、重复运行及 wheel 内 SQL 文件。
 
 ## 测试层次
 

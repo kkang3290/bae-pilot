@@ -25,6 +25,7 @@ class SemanticSearch:
         self.required = required
         self.timeout = timeout
         self._cache = OrderedDict()
+        self._query_cache = OrderedDict()
         self._pending = deque()
         self._worker = None
 
@@ -32,6 +33,18 @@ class SemanticSearch:
         if self._worker:
             await self._worker
         self._cache.clear()
+        self._query_cache.clear()
+
+    def _lookup(self, key, is_query):
+        cache = self._query_cache if is_query else self._cache
+        if key in cache:
+            cache.move_to_end(key)
+            return cache[key]
+        other = self._cache if is_query else self._query_cache
+        if key in other:
+            other.move_to_end(key)
+            return other[key]
+        return None
 
     async def _flush(self):
         # Only one inference runs at a time. Waiting for the same encoder
@@ -41,44 +54,67 @@ class SemanticSearch:
             await asyncio.sleep(0.001)
             batch = []
             missing = {}
+            memory_keys = set()
+            query_keys = set()
             for _ in range(min(4, len(self._pending))):
-                future, texts = self._pending.popleft()
+                future, texts, req_query_keys = self._pending.popleft()
                 if future.cancelled():
                     continue
-                batch.append((future, texts))
-                missing.update((k, v) for k, v in texts.items() if k not in self._cache)
+                batch.append((future, texts, req_query_keys))
+                for key, text in texts.items():
+                    if key in req_query_keys:
+                        query_keys.add(key)
+                    else:
+                        memory_keys.add(key)
+                    if key not in self._cache and key not in self._query_cache:
+                        missing[key] = text
             try:
                 if missing:
                     vectors = await asyncio.to_thread(self.encoder.encode, list(missing.values()))
-                    self._cache.update(zip(missing, vectors, strict=True))
-                for future, texts in batch:
+                    for key, vector in zip(missing, vectors, strict=True):
+                        if key in memory_keys:
+                            self._cache[key] = vector
+                            self._cache.move_to_end(key)
+                        if key in query_keys:
+                            self._query_cache[key] = vector
+                            self._query_cache.move_to_end(key)
+                for future, texts, req_query_keys in batch:
                     if future.cancelled():
                         continue
-                    future.set_result([self._cache[key] for key in texts])
+                    future.set_result(
+                        [
+                            self._query_cache[key]
+                            if key in req_query_keys and key in self._query_cache
+                            else self._cache[key]
+                            for key in texts
+                        ]
+                    )
             except Exception:
-                for future, _ in batch:
+                for future, _, _ in batch:
                     if not future.done():
                         future.set_exception(AppError("semantic_inference_failed", 503))
             finally:
                 while len(self._cache) > 8192:
                     self._cache.popitem(last=False)
+                while len(self._query_cache) > 256:
+                    self._query_cache.popitem(last=False)
 
-    async def _vectors(self, scope, texts):
-        # The cache holds only opaque per-conversation keys and local vectors.
+    async def _vectors(self, scope, texts, *, query_keys=frozenset()):
+        # Keep short-lived query vectors separate from long-lived memory vectors.
         keys = [(scope, sha256(text.encode()).digest()) for text in texts]
         vectors = {}
         missing = {}
         for key, text in zip(keys, texts, strict=True):
-            if key in self._cache:
-                self._cache.move_to_end(key)
-                vectors[key] = self._cache[key]
+            cached = self._lookup(key, key in query_keys)
+            if cached is not None:
+                vectors[key] = cached
             else:
                 missing[key] = text
         if missing:
             if len(self._pending) >= 64:
                 raise AppError("semantic_queue_full", 503)
             future = asyncio.get_running_loop().create_future()
-            self._pending.append((future, missing))
+            self._pending.append((future, missing, query_keys))
             if self._worker is None or self._worker.done():
                 self._worker = asyncio.create_task(self._flush(), name="baepilot-semantic")
             vectors.update(zip(missing, await future, strict=True))
@@ -91,11 +127,26 @@ class SemanticSearch:
             if row["quote"] not in detail:
                 detail += " " + row["quote"]
             texts.extend((row["topic"], row["topic"] + " " + detail))
-        encoded = iter(await self._vectors(scope, texts))
-        query = next(encoded)
+        query_key = (scope, sha256(text.encode()).digest())
+        encoded = await self._vectors(scope, texts, query_keys=frozenset({query_key}))
+        query = encoded[0]
+        if rows and hasattr(query, "ndim"):
+            import numpy as np
+
+            topics = np.stack(encoded[1::2])
+            details = np.stack(encoded[2::2])
+            topic_scores = topics @ query
+            detail_scores = details @ query
+            blended = np.maximum(detail_scores, 0.65 * topic_scores + 0.35 * detail_scores)
+            return {
+                row["memory_id"]: float(score)
+                for row, score in zip(rows, blended, strict=True)
+                if score >= 0.56
+            }
+        it = iter(encoded[1:])
         scores = {}
         for row in rows:
-            topic, detail = next(encoded), next(encoded)
+            topic, detail = next(it), next(it)
             content_score = float(query @ detail)
             score = max(content_score, 0.65 * float(query @ topic) + 0.35 * content_score)
             if score >= 0.56:
@@ -122,7 +173,7 @@ class SemanticSearch:
                 logger.warning(
                     "semantic_fallback", extra={"error_code": "semantic_inference_failed"}
                 )
-                return {}
+                return top
             top.update(batch)
             top = dict(nlargest(16, top.items(), key=lambda pair: pair[1]))
             before = rows[-1]["memory_id"]
